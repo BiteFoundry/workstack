@@ -32,8 +32,9 @@ mod tests {
 
     use super::*;
     use crate::config::AppConfig;
-    use crate::models::{Priority, TaskStatus};
-    use crate::storage::{seed_demo_workspace, WorkStore};
+    use crate::models::{InboxItem, InboxStatus, Priority, TaskStatus};
+    use crate::plugins::{builtin_manifests, PluginRegistry};
+    use crate::storage::{seed_demo_workspace, WorkStore, MANUAL_PLUGIN_ID};
     use crate::ui::state::{fmt_day, today, ModalState};
 
     const SIZES: [(u16, u16); 2] = [(120, 36), (72, 24)];
@@ -106,6 +107,67 @@ mod tests {
             .visible()
             .iter()
             .any(|toast| toast.message.contains(needle))
+    }
+
+    /// Demo state over the built-in manifests only, with `obsidian` (no `open_item`) installed or not.
+    fn state_with_obsidian(installed: bool) -> AppState {
+        let mut state = demo_state();
+        state.plugins = PluginRegistry::from_manifests(builtin_manifests(), &AppConfig::default());
+        state
+            .plugins
+            .get_mut("obsidian")
+            .expect("builtin")
+            .installed = installed;
+        state
+    }
+
+    fn inbox_item(plugin_id: &str) -> InboxItem {
+        InboxItem {
+            id: "C-0002".into(),
+            plugin_id: plugin_id.into(),
+            source_ref: "Daily.md:12".into(),
+            source_url: None,
+            title: "Ship v0.1.1".into(),
+            summary: String::new(),
+            status: InboxStatus::Inbox,
+            linked_task_id: None,
+            fetched_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn open_inbox_item_falls_back_to_plugin_tui_when_open_item_is_none() {
+        let mut state = state_with_obsidian(true);
+        assert!(state.open_inbox_item(&inbox_item("obsidian")));
+        let handoff = state
+            .pending_handoff
+            .take()
+            .expect("hands off to the app TUI");
+        assert_eq!(handoff.plugin_id, "obsidian");
+        assert!(
+            handoff.program.contains("bitefoundry-obsidian"),
+            "{}",
+            handoff.program
+        );
+        assert!(handoff.args.is_empty());
+        assert!(!has_toast(&state, "has no source link"));
+    }
+
+    #[test]
+    fn open_inbox_item_without_url_reports_not_installed_when_plugin_missing() {
+        let mut state = state_with_obsidian(false);
+        assert!(!state.open_inbox_item(&inbox_item("obsidian")));
+        assert!(state.pending_handoff.is_none());
+        assert!(has_toast(&state, "Obsidian isn't installed on PATH"));
+    }
+
+    #[test]
+    fn open_manual_inbox_item_without_plugin_or_url_shows_no_source_link() {
+        let mut state = state_with_obsidian(true);
+        assert!(!state.open_inbox_item(&inbox_item(MANUAL_PLUGIN_ID)));
+        assert!(state.pending_handoff.is_none());
+        assert!(has_toast(&state, "C-0002 has no source link to open"));
     }
 
     #[test]

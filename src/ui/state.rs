@@ -1919,22 +1919,18 @@ impl AppState {
         url: Option<&str>,
         label: &str,
     ) -> bool {
-        let native = match (plugin, source_ref) {
-            (Some(pid), Some(sref)) if !sref.trim().is_empty() => {
-                self.plugins.get(pid).and_then(|status| {
-                    PluginRegistry::open_item_command(&status.manifest, sref).map(
-                        |(program, args)| {
-                            let row = PluginRow::from_status(status, 0, true);
-                            (row, program, args)
-                        },
-                    )
-                })
-            }
-            _ => None,
-        };
+        // Focus the item when the app supports it, else open the app's own TUI.
+        let native = plugin
+            .and_then(|pid| self.plugins.get(pid))
+            .and_then(|status| {
+                let (program, args) = source_ref
+                    .and_then(|sref| PluginRegistry::open_item_command(&status.manifest, sref))
+                    .or_else(|| PluginRegistry::tui_command(&status.manifest))?;
+                Some((PluginRow::from_status(status, 0, true), program, args))
+            });
         let url = url.filter(|u| is_openable_url(u));
         if let Some((row, program, args)) = native {
-            if row.installed || url.is_none() {
+            if row.installed {
                 self.pending_handoff = Some(PendingHandoff {
                     plugin_id: row.id,
                     label: format!("{} · {label}", row.name),
@@ -1942,6 +1938,11 @@ impl AppState {
                     args,
                 });
                 return true;
+            }
+            if url.is_none() {
+                self.toasts
+                    .info(format!("{} isn't installed on PATH", row.name));
+                return false;
             }
         }
         if let Some(url) = url {
