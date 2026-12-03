@@ -171,6 +171,86 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_inbox_opens_in_app_reader_without_leaving_ws() {
+        let mut state = demo_state();
+        press(&mut state, '3');
+        assert_eq!(state.active_view, ActiveView::Inbox);
+
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert!(
+            state.pending_handoff.is_none(),
+            "Enter must stay inside ws instead of auto-launching external apps"
+        );
+        let req_id = match &state.modal {
+            Some(ModalState::Reader(reader)) => reader.request_id,
+            other => panic!("expected in-app Reader modal, got {other:?}"),
+        };
+
+        for (width, height) in SIZES {
+            let mut term = terminal(width, height);
+            let screen = render(&mut term, &mut state);
+            assert!(
+                screen.contains("Reader"),
+                "Reader renders at {width}x{height}:\n{screen}"
+            );
+        }
+
+        state.finish_read(
+            req_id,
+            "outlook".into(),
+            "ref-1".into(),
+            Ok("# Full Email\nBody from plugin".into()),
+        );
+        assert_eq!(
+            state
+                .reader_cache
+                .get(&("outlook".into(), "ref-1".into()))
+                .map(String::as_str),
+            Some("# Full Email\nBody from plugin")
+        );
+
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(state.modal.is_none(), "Esc closes the in-app Reader");
+    }
+
+    #[test]
+    fn enter_on_task_opens_in_app_reader_and_o_explicitly_hands_off() {
+        let mut state = state_with_obsidian(true);
+        state
+            .store
+            .upsert_plugin_inbox_items(&[crate::models::PulledInboxItem {
+                plugin_id: "obsidian".into(),
+                source_ref: "Daily.md:12".into(),
+                source_url: Some("https://example.com/doc".into()),
+                title: "Read inside ws first".into(),
+                summary: "Cached preview text".into(),
+            }])
+            .expect("insert inbox item");
+        state.reload_all();
+        press(&mut state, '3');
+        state.inbox_selected = state
+            .inbox
+            .iter()
+            .position(|i| i.source_ref == "Daily.md:12")
+            .expect("inserted obsidian inbox item");
+        state.sync_inspector();
+
+        // Enter reads in-app (never auto-leaves ws)
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert!(matches!(state.modal, Some(ModalState::Reader(_))));
+        assert!(state.pending_handoff.is_none());
+
+        // Explicit `o` inside Reader hands off to the native app TUI
+        press(&mut state, 'o');
+        assert!(state.modal.is_none());
+        let handoff = state
+            .pending_handoff
+            .take()
+            .expect("explicit o hands off to app");
+        assert_eq!(handoff.plugin_id, "obsidian");
+    }
+
+    #[test]
     fn all_views_render_at_wide_and_narrow_sizes() {
         for (width, height) in SIZES {
             let mut state = demo_state();

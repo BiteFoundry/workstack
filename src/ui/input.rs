@@ -26,8 +26,8 @@ use crate::models::TaskStatus;
 use crate::ui::actions::{ActionId, REGISTRY};
 use crate::ui::state::{
     ActiveView, AppState, FrameButton, HitTarget, InspectorTab, ModalState, ObjTreeRow, PaneFocus,
-    PromptKind, DIVIDER_INSPECTOR, DIVIDER_SIDEBAR, INSPECTOR_MIN_WIDTH, SCROLL_INSPECTOR,
-    SCROLL_MAIN, SIDEBAR_MIN_WIDTH,
+    PromptKind, ReaderState, ReaderTarget, DIVIDER_INSPECTOR, DIVIDER_SIDEBAR, INSPECTOR_MIN_WIDTH,
+    SCROLL_INSPECTOR, SCROLL_MAIN, SIDEBAR_MIN_WIDTH,
 };
 use crate::ui::theme::Theme;
 
@@ -178,7 +178,9 @@ fn map_char(state: &AppState, ch: char) -> Option<ActionId> {
         'd' => ActionId::Done,
         'x' if view == ActiveView::Inbox && main => ActionId::InboxDismiss,
         'x' => ActionId::Drop,
+        'o' if view == ActiveView::Inbox && main => ActionId::OpenInApp,
         'o' => ActionId::Reopen,
+        'O' => ActionId::OpenUrl,
         'p' => ActionId::CyclePriority,
         'e' if on_kr => ActionId::KrSetExact,
         'e' => ActionId::EditDetail,
@@ -235,6 +237,10 @@ pub fn dispatch(state: &mut AppState, action: ActionId) {
         ActionId::PageDown => state.move_selection(page_step(state)),
         ActionId::PageUp => state.move_selection(-page_step(state)),
         ActionId::Open => open_selected(state),
+        ActionId::OpenInApp => open_selected_in_app(state),
+        ActionId::OpenUrl => {
+            let _ = state.open_selected_url();
+        }
         ActionId::Start => state.set_selected_task_status(TaskStatus::Started),
         ActionId::Done => state.set_selected_task_status(TaskStatus::Done),
         ActionId::Drop => state.set_selected_task_status(TaskStatus::Dropped),
@@ -302,7 +308,7 @@ fn back(state: &mut AppState) {
     }
 }
 
-/// `Enter`: native app handoff (`open_item_command`) or the OS browser for the selection.
+/// `Enter`: open the selected item/page inside WorkStack's in-app Reader (never auto-leaves `ws`).
 fn open_selected(state: &mut AppState) {
     if state.pane_focus == PaneFocus::Sidebar {
         state.pane_focus = PaneFocus::Main;
@@ -312,10 +318,8 @@ fn open_selected(state: &mut AppState) {
     match state.active_view {
         ActiveView::Inbox if !(inspector && state.selected_task_detail.is_some()) => {
             match state.selected_inbox().cloned() {
-                Some(item) => {
-                    let _ = state.open_inbox_item(&item);
-                }
-                None => state.toasts.info("Inbox zero — nothing to open"),
+                Some(item) => state.open_inbox_reader(&item),
+                None => state.toasts.info("Inbox zero — nothing to read"),
             }
             return;
         }
@@ -333,13 +337,31 @@ fn open_selected(state: &mut AppState) {
         _ => {}
     }
     let Some(task) = state.selected_task() else {
-        state.toasts.info("Select something to open");
+        state.toasts.info("Select something to read");
         return;
     };
-    if task.source_url.is_some() || task.source_plugin.is_some() {
-        let _ = state.open_task_source(&task);
-    } else {
-        state.pane_focus = PaneFocus::Inspector;
+    state.open_task_reader(&task);
+}
+
+/// Explicit `o` / `[App]`: hand off to the native BiteFoundry app TUI (or URL if none).
+fn open_selected_in_app(state: &mut AppState) {
+    let inspector = state.pane_focus == PaneFocus::Inspector;
+    if state.active_view == ActiveView::Inbox
+        && !(inspector && state.selected_task_detail.is_some())
+    {
+        match state.selected_inbox().cloned() {
+            Some(item) => {
+                let _ = state.open_inbox_item(&item);
+            }
+            None => state.toasts.info("Inbox zero — nothing to open"),
+        }
+        return;
+    }
+    match state.selected_task() {
+        Some(task) => {
+            let _ = state.open_task_source(&task);
+        }
+        None => state.toasts.info("Select something to open"),
     }
 }
 
@@ -739,6 +761,90 @@ fn modal_key(state: &mut AppState, modal: &mut ModalState, key: KeyEvent) -> boo
             }
             ConfirmOutcome::Ignored => true,
         },
+        ModalState::Reader(reader) => {
+            let key = normalize_ime_key(key);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => false,
+                KeyCode::Char('c') if ctrl => false,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    reader.scroll = reader.scroll.saturating_add(1);
+                    true
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    reader.scroll = reader.scroll.saturating_sub(1);
+                    true
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    reader.scroll = reader.scroll.saturating_add(10);
+                    true
+                }
+                KeyCode::PageUp => {
+                    reader.scroll = reader.scroll.saturating_sub(10);
+                    true
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    reader.scroll = 0;
+                    true
+                }
+                KeyCode::Char('o') => run_reader_action(state, reader, ActionId::OpenInApp),
+                KeyCode::Char('O') => run_reader_action(state, reader, ActionId::OpenUrl),
+                KeyCode::Char('c') => run_reader_action(state, reader, ActionId::InboxConvert),
+                KeyCode::Char('x') => run_reader_action(state, reader, ActionId::InboxDismiss),
+                KeyCode::Char('e') => run_reader_action(state, reader, ActionId::EditDetail),
+                KeyCode::Char('y') => run_reader_action(state, reader, ActionId::YankContext),
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Runs an explicit action from inside the in-app Reader; returns `true` if the Reader stays open.
+fn run_reader_action(state: &mut AppState, reader: &ReaderState, action: ActionId) -> bool {
+    match action {
+        ActionId::Back => false,
+        ActionId::OpenInApp => {
+            let launched = match &reader.target {
+                ReaderTarget::Inbox(id) => state
+                    .inbox
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .cloned()
+                    .is_some_and(|item| state.open_inbox_item(&item)),
+                ReaderTarget::Task(id) => state
+                    .find_task(id)
+                    .cloned()
+                    .is_some_and(|task| state.open_task_source(&task)),
+            };
+            !launched
+        }
+        ActionId::OpenUrl => {
+            match reader.source_url.as_deref() {
+                Some(url) => state.open_url(url),
+                None => state
+                    .toasts
+                    .info(format!("{} has no web URL to open", reader.item_id)),
+            }
+            true
+        }
+        ActionId::InboxConvert if matches!(reader.target, ReaderTarget::Inbox(_)) => {
+            state.convert_selected_inbox();
+            false
+        }
+        ActionId::InboxDismiss if matches!(reader.target, ReaderTarget::Inbox(_)) => {
+            state.dismiss_selected_inbox();
+            false
+        }
+        ActionId::EditDetail if matches!(reader.target, ReaderTarget::Task(_)) => {
+            state.pane_focus = PaneFocus::Inspector;
+            state.inspector_tab = InspectorTab::Details;
+            state.begin_detail_edit();
+            false
+        }
+        ActionId::YankContext => {
+            state.copy_to_clipboard(&reader.body, &format!("{} content", reader.item_id));
+            true
+        }
+        _ => true,
     }
 }
 
@@ -807,7 +913,8 @@ pub fn handle_paste(state: &mut AppState, text: &str) {
         }
         ModalState::ConfirmDelete { .. }
         | ModalState::Help { .. }
-        | ModalState::LinkInbox { .. } => {}
+        | ModalState::LinkInbox { .. }
+        | ModalState::Reader(_) => {}
     }
     if state.modal.is_none() {
         state.modal = Some(modal);
@@ -1033,15 +1140,34 @@ fn click_target(state: &mut AppState, target: HitTarget, pos: Position, click: C
         }
         HitTarget::InspectorSource => {
             if let Some(task) = state.selected_task_detail.as_ref().map(|d| d.task.clone()) {
+                state.open_task_reader(&task);
+            } else if let Some(item) = state.selected_inbox().cloned() {
+                state.open_inbox_reader(&item);
+            }
+        }
+        HitTarget::InspectorOpenApp => {
+            if let Some(task) = state.selected_task_detail.as_ref().map(|d| d.task.clone()) {
                 let _ = state.open_task_source(&task);
             } else if let Some(item) = state.selected_inbox().cloned() {
                 let _ = state.open_inbox_item(&item);
-            } else if let Some(url) = state.links.hit(pos.x, pos.y).map(str::to_string) {
+            }
+        }
+        HitTarget::InspectorOpenUrl => {
+            if let Some(url) = state
+                .selected_task_detail
+                .as_ref()
+                .and_then(|d| d.task.source_url.clone())
+                .or_else(|| state.selected_inbox().and_then(|i| i.source_url.clone()))
+                .or_else(|| state.links.hit(pos.x, pos.y).map(str::to_string))
+            {
                 state.open_url(&url);
             }
         }
         HitTarget::Hint(action) => dispatch(state, action),
-        HitTarget::ModalRow(_) | HitTarget::ConfirmOk | HitTarget::ConfirmCancel => {}
+        HitTarget::ModalRow(_)
+        | HitTarget::ConfirmOk
+        | HitTarget::ConfirmCancel
+        | HitTarget::ReaderAction(_) => {}
     }
 }
 
@@ -1133,6 +1259,10 @@ fn click_modal(state: &mut AppState, pos: Position, click: ClickKind) {
             _ => inside,
         },
         ModalState::Help { .. } => inside,
+        ModalState::Reader(reader) => match hit {
+            Some(HitTarget::ReaderAction(action)) => run_reader_action(state, reader, action),
+            _ => inside,
+        },
         ModalState::QuickAdd { .. } | ModalState::Prompt { .. } => true,
     };
     if keep && state.modal.is_none() {

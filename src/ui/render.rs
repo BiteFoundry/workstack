@@ -34,8 +34,8 @@ use crate::models::{FocusItem, Task, TaskDetail, TaskStatus, WorklogEntry, Workl
 use crate::ui::actions::{hint_actions, leader_title, ActionId, REGISTRY};
 use crate::ui::state::{
     current_quarter, fmt_day, today, ActiveView, AppState, FrameButton, HitTarget, InspectorTab,
-    ModalState, ObjTreeRow, PaneFocus, PaneRects, PromptKind, DIVIDER_INSPECTOR, DIVIDER_SIDEBAR,
-    INSPECTOR_MIN_WIDTH, SIDEBAR_MIN_WIDTH, UNALIGNED_KEY,
+    ModalState, ObjTreeRow, PaneFocus, PaneRects, PromptKind, ReaderState, ReaderTarget,
+    DIVIDER_INSPECTOR, DIVIDER_SIDEBAR, INSPECTOR_MIN_WIDTH, SIDEBAR_MIN_WIDTH, UNALIGNED_KEY,
 };
 use crate::ui::theme::{progress_bar, status_glyph, Theme};
 
@@ -73,15 +73,23 @@ const THEME_HINTS: &[HintItem<'static>] = &[
     ("Esc", "revert", None),
 ];
 const HELP_HINTS: &[HintItem<'static>] = &[("↑↓", "scroll", None), ("Esc", "close", None)];
+const READER_HINTS: &[HintItem<'static>] = &[
+    ("↑↓", "scroll", None),
+    ("o", "open app", None),
+    ("O", "browser", None),
+    ("y", "copy", None),
+    ("Esc", "close", None),
+];
 const CONFIRM_HINTS: &[HintItem<'static>] =
     &[("Shift+Y", "delete forever", None), ("n/Esc", "keep", None)];
 const LEADER_HINTS: &[HintItem<'static>] = &[("Esc", "cancel chord", None)];
 
 const INBOX_HINTS: &[(&str, &str, ActionId)] = &[
+    ("Enter", "Read", ActionId::Open),
     ("c", "Task", ActionId::InboxConvert),
     ("l", "Link", ActionId::InboxLink),
+    ("o", "App", ActionId::OpenInApp),
     ("x", "Dismiss", ActionId::InboxDismiss),
-    ("Enter", "Open", ActionId::Open),
     ("R", "Pull", ActionId::PullApps),
     ("I", "Capture", ActionId::InboxCapture),
     ("f", "Filter", ActionId::InboxFilter),
@@ -1694,18 +1702,27 @@ fn draw_task_detail(
         y += 1;
     }
     if (task.source_plugin.is_some() || task.source_url.is_some()) && y < bottom {
-        let label = match task.source_plugin.as_deref() {
-            Some(pid) => {
-                let (glyph, name) = state.plugin_label(pid);
-                clean(&format!("{glyph} Open in {name}"))
-            }
-            None => "Open link".to_string(),
-        };
-        let enter = if ctx.ascii { "(Enter)" } else { "⏎" };
-        let text = format!("{} {label} {enter}", ctx.icons.link);
         let mut pen = Pen::new(buf, Rect::new(inner.x, y, inner.width, 1));
-        let rect = hover_text(&mut pen, &text, ctx.theme.tokens().link_style(true), ctx);
-        out.hits.push(rect, HitTarget::InspectorSource);
+        let enter = if ctx.ascii { "Enter" } else { "⏎" };
+        let read_rect = put_button(&mut pen, enter, "Read", ctx);
+        out.hits.push(read_rect, HitTarget::InspectorSource);
+        if let Some(pid) = task.source_plugin.as_deref() {
+            let (glyph, name) = state.plugin_label(pid);
+            let label = clean(&format!("{glyph} {name}"));
+            if pen.room() > UnicodeWidthStr::width(label.as_str()) + 4 {
+                pen.space(1);
+                let rect = hover_text(&mut pen, &format!("[{label}]"), ctx.secondary(), ctx);
+                out.hits.push(rect, HitTarget::InspectorOpenApp);
+            }
+        }
+        if let Some(url) = task.source_url.as_deref() {
+            if pen.room() >= 6 {
+                pen.space(1);
+                let rect = hover_text(&mut pen, "[URL]", ctx.theme.tokens().link_style(true), ctx);
+                out.hits.push(rect, HitTarget::InspectorOpenUrl);
+                out.links.add(rect, url);
+            }
+        }
         y += 1;
     }
     if y >= bottom {
@@ -1896,27 +1913,48 @@ fn draw_context_detail(
                     );
                     y += 1;
                 }
-                let openable = item.source_url.is_some() || !item.source_ref.trim().is_empty();
-                if openable && y < bottom {
-                    let enter = if ctx.ascii { "(Enter)" } else { "⏎" };
-                    let text = format!("{} Open {enter}", ctx.icons.link);
+                if y < bottom {
                     let mut pen = Pen::new(buf, Rect::new(inner.x, y, inner.width, 1));
-                    let style = ctx.theme.tokens().link_style(true);
-                    let rect = hover_text(&mut pen, &text, style, ctx);
-                    out.hits.push(rect, HitTarget::InspectorSource);
+                    let enter = if ctx.ascii { "Enter" } else { "⏎" };
+                    let read_rect = put_button(&mut pen, enter, "Read", ctx);
+                    out.hits.push(read_rect, HitTarget::InspectorSource);
+                    if state.plugins.get(&item.plugin_id).is_some() && pen.room() >= 7 {
+                        pen.space(1);
+                        let app_rect = put_button(&mut pen, "o", "App", ctx);
+                        out.hits.push(app_rect, HitTarget::InspectorOpenApp);
+                    }
                     if let Some(url) = item.source_url.as_deref() {
-                        out.links.add(rect, url);
+                        if pen.room() >= 7 {
+                            pen.space(1);
+                            let url_rect = put_button(&mut pen, "O", "URL", ctx);
+                            out.hits.push(url_rect, HitTarget::InspectorOpenUrl);
+                            out.links.add(url_rect, url);
+                        }
                     }
                     y += 1;
                 }
                 rows.push(Row::blank());
-                let summary = sanitize_terminal_text(&item.summary);
-                for line in wrap_plain_text(&summary, width.saturating_sub(2)) {
-                    rows.push(Row::text(line, ctx.secondary()));
+                let cached = state
+                    .reader_cache
+                    .get(&(item.plugin_id.clone(), item.source_ref.clone()))
+                    .map(String::as_str);
+                let body_text = cached.unwrap_or(&item.summary);
+                let clean_body = sanitize_terminal_text(body_text);
+                if clean_body.trim().is_empty() {
+                    rows.push(Row::text(
+                        "Press Enter to read this page inside WorkStack.",
+                        ctx.muted(),
+                    ));
+                } else {
+                    let md_width = inner.width.saturating_sub(2);
+                    let html = ctx.theme.to_html_theme();
+                    for line in render_markdown(&clean_body, md_width, &html, false) {
+                        rows.push(Row { item: None, line });
+                    }
                 }
                 rows.push(Row::blank());
                 rows.push(Row::text(
-                    "c → task · l → link · x dismiss · u undo",
+                    "Enter read · o app · O url · c task · x dismiss",
                     ctx.subtle(),
                 ));
             } else {
@@ -2118,6 +2156,7 @@ fn context_hints(state: &AppState) -> Option<&'static [HintItem<'static>]> {
         Some(ModalState::WorkspacePicker { .. }) => Some(WORKSPACE_HINTS),
         Some(ModalState::ThemePicker { .. }) => Some(THEME_HINTS),
         Some(ModalState::Help { .. }) => Some(HELP_HINTS),
+        Some(ModalState::Reader(_)) => Some(READER_HINTS),
         Some(ModalState::ConfirmDelete { .. }) => Some(CONFIRM_HINTS),
         None if state.detail_editing => Some(EDIT_HINTS),
         None if state.leader.is_some() => Some(LEADER_HINTS),
@@ -2495,5 +2534,121 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
                 Pen::new(buf, last).put("Each workspace is its own SQLite file", ctx.subtle());
             }
         }
+        ModalState::Reader(reader) => {
+            let spinner = state.spinner_frame;
+            let buf = frame.buffer_mut();
+            let rect = draw_reader_modal(buf, area, reader, spinner, ctx, hits);
+            state.pane_rects.modal = rect;
+        }
     }
+}
+
+fn draw_reader_modal(
+    buf: &mut Buffer,
+    area: Rect,
+    reader: &mut ReaderState,
+    spinner_frame: usize,
+    ctx: &Ctx<'_>,
+    hits: &mut HitMap<HitTarget>,
+) -> Rect {
+    let w = (area.width.saturating_mul(88) / 100)
+        .clamp(50, 114)
+        .min(area.width.saturating_sub(2));
+    let h = (area.height.saturating_mul(86) / 100)
+        .clamp(12, 42)
+        .min(area.height.saturating_sub(2));
+    let box_title = format!("Reader{}{}", ctx.sep(), reader.item_id);
+    let (outer, inner) = modal_box(buf, area, (w, h), &box_title, ctx, hits);
+    if inner.width < 10 || inner.height < 6 {
+        return outer;
+    }
+
+    let width = usize::from(inner.width);
+    let bottom = inner.bottom();
+    let mut y = inner.y;
+
+    let title = sanitize_terminal_inline(&reader.title);
+    for line in wrap_plain_text(&title, width).into_iter().take(2) {
+        if y < bottom.saturating_sub(2) {
+            buf.set_stringn(inner.x, y, &line, width, ctx.bold());
+            y += 1;
+        }
+    }
+    if y < bottom.saturating_sub(2) {
+        let meta = truncate_width(&sanitize_terminal_inline(&reader.meta), width);
+        buf.set_stringn(inner.x, y, &meta, width, ctx.muted());
+        y += 1;
+    }
+    if reader.loading && y < bottom.saturating_sub(2) {
+        let spin = ctx.icons.spinner_frame(spinner_frame);
+        let msg = truncate_width(&format!("{spin} Loading full page…"), width);
+        buf.set_stringn(inner.x, y, &msg, width, ctx.brand());
+        y += 1;
+    } else if let Some(note) = reader.note.as_deref() {
+        if y < bottom.saturating_sub(2) {
+            let msg = truncate_width(&sanitize_terminal_inline(note), width);
+            buf.set_stringn(inner.x, y, &msg, width, ctx.subtle());
+            y += 1;
+        }
+    }
+    if y < bottom.saturating_sub(2) {
+        let rule = if ctx.ascii { "-" } else { "─" }.repeat(width);
+        buf.set_stringn(inner.x, y, &rule, width, ctx.fs.rule);
+        y += 1;
+    }
+
+    // Reserve bottom row for clickable reader action buttons.
+    let footer_y = bottom.saturating_sub(1);
+    let body_h = footer_y.saturating_sub(y);
+    if body_h > 0 {
+        let body_rect = Rect::new(inner.x, y, inner.width, body_h);
+        let md_width = body_rect.width.saturating_sub(2);
+        let html = ctx.theme.to_html_theme();
+        let clean_body = sanitize_terminal_text(&reader.body);
+        let rows: Vec<Row> = render_markdown(&clean_body, md_width, &html, false)
+            .into_iter()
+            .map(|line| Row { item: None, line })
+            .collect();
+        let spec = ListSpec {
+            selected: None,
+            focused: true,
+            offset: reader.scroll,
+        };
+        let (offset, _) = paint_rows(buf, body_rect, &rows, spec, ctx, hits, |_| {
+            HitTarget::ModalRow(0)
+        });
+        reader.scroll = offset;
+    }
+
+    // Footer buttons.
+    let mut pen = Pen::new(buf, Rect::new(inner.x, footer_y, inner.width, 1));
+    let mut buttons: Vec<(&str, &str, ActionId)> = Vec::new();
+    match reader.target {
+        ReaderTarget::Inbox(_) => {
+            buttons.push(("c", "Task", ActionId::InboxConvert));
+            buttons.push(("x", "Dismiss", ActionId::InboxDismiss));
+        }
+        ReaderTarget::Task(_) => {
+            buttons.push(("e", "Edit", ActionId::EditDetail));
+        }
+    }
+    if reader.plugin_id.is_some() {
+        buttons.push(("o", "Open App", ActionId::OpenInApp));
+    }
+    if reader.source_url.is_some() {
+        buttons.push(("O", "Browser", ActionId::OpenUrl));
+    }
+    buttons.push(("y", "Copy", ActionId::YankContext));
+    buttons.push(("Esc", "Close", ActionId::Back));
+
+    for (key, label, action) in buttons {
+        if pen.room() < key.len() + label.len() + 4 {
+            break;
+        }
+        let rect = put_button(&mut pen, key, label, ctx);
+        hits.push(rect, HitTarget::ReaderAction(action));
+        pen.space(1);
+    }
+
+    outer
 }

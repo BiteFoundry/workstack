@@ -32,6 +32,8 @@ pub enum ActionId {
     PageDown,
     PageUp,
     Open,
+    OpenInApp,
+    OpenUrl,
     // Task (Focus / Board / OKRs / Inspector)
     Start,
     Done,
@@ -167,7 +169,9 @@ const ACTIONS: &[Action] = &[
     // ── Task actions: one keypress, no confirmation, always undoable ──
     act(ActionId::Start, &["s"], "Start task", "Task", TASK_SCOPES, 1, Some("Start")),
     act(ActionId::Done, &["d"], "Complete task (works even when blocked)", "Task", TASK_SCOPES, 2, Some("Done")),
-    act(ActionId::Open, &["Enter"], "Open source link / app item", "Task", LIST_SCOPES, 3, Some("Open")),
+    act(ActionId::Open, &["Enter"], "Read item / page inside WorkStack", "Task", LIST_SCOPES, 3, Some("Read")),
+    act(ActionId::OpenInApp, &["o"], "Open in native BiteFoundry app TUI", "Inbox", INBOX, 3, Some("App")),
+    act(ActionId::OpenUrl, &["O"], "Open external web URL in browser", "Task", LIST_SCOPES, 35, None),
     act(ActionId::CyclePriority, &["p"], "Cycle priority P0→P3", "Task", TASK_SCOPES, 5, Some("Prio")),
     act(ActionId::Drop, &["x"], "Drop task", "Task", TASK_SCOPES, 6, Some("Drop")),
     act(ActionId::Reopen, &["o"], "Reopen task", "Task", TASK_SCOPES, 7, None),

@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use bitefoundry_runtime::{is_openable_url, sanitize_terminal_inline};
+use bitefoundry_runtime::{is_openable_url, sanitize_terminal_inline, sanitize_terminal_text};
 use chrono::{DateTime, Local};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -27,7 +27,11 @@ use crate::{
 
 /// Pull timeout used when a manifest does not set `inbox.timeout_secs`.
 pub const DEFAULT_PULL_TIMEOUT_SECS: u64 = 20;
+/// In-app Reader fetch timeout per item.
+pub const DEFAULT_READ_TIMEOUT_SECS: u64 = 10;
 const MAX_PULL_TIMEOUT_SECS: u64 = 600;
+const MAX_READ_TIMEOUT_SECS: u64 = 30;
+const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 280;
 const MAX_ERROR_CHARS: usize = 240;
@@ -257,6 +261,124 @@ pub async fn pull_plugin(
         bail!("`{name}` failed with {code}: {detail}");
     }
     parse_plugin_json(&inbox.parser, &manifest.id, &stdout)
+}
+
+/// Fetches a single item's readable Markdown/text body for the in-app Reader.
+///
+/// Runs the plugin's `read_item` command off-screen (no interactive terminal, `NO_COLOR=1`) and
+/// returns terminal-safe Markdown/text, extracting the body field when the plugin prints JSON.
+pub async fn read_plugin_item(
+    manifest: &PluginManifest,
+    source_ref: &str,
+    timeout_secs: u64,
+) -> Result<String> {
+    let Some((program, args)) = PluginRegistry::read_item_command(manifest, source_ref) else {
+        bail!("plugin `{}` has no in-app reader command", manifest.id);
+    };
+    let name = one_line(&program);
+    let secs = timeout_secs.clamp(1, MAX_READ_TIMEOUT_SECS);
+
+    let mut command = Command::new(&program);
+    command
+        .args(&args)
+        .env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let output = match tokio::time::timeout(Duration::from_secs(secs), command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
+            bail!("`{name}` is not installed or not on PATH")
+        }
+        Ok(Err(err)) => return Err(err).with_context(|| format!("failed to run `{name}`")),
+        Err(_elapsed) => return Err(PullTimeout { secs }.into()),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = output.status.code().map_or_else(
+            || "a signal".to_string(),
+            |code| format!("exit code {code}"),
+        );
+        let detail = failure_detail(&stdout, &stderr);
+        if detail.is_empty() {
+            bail!("`{name}` failed with {code}");
+        }
+        bail!("`{name}` failed with {code}: {detail}");
+    }
+
+    extract_readable_content(&stdout)
+}
+
+/// Normalizes plugin `read_item` stdout (Markdown, plain text, or JSON envelope) into clean,
+/// terminal-safe text bounded to [`MAX_READ_BYTES`].
+pub fn extract_readable_content(raw: &str) -> Result<String> {
+    let trimmed = strip_bom(raw).trim();
+    if trimmed.is_empty() {
+        bail!("empty response");
+    }
+    let body = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => {
+                if let Some(err) = envelope_error(&value) {
+                    bail!("{}", clip(&one_line(&err), MAX_ERROR_CHARS));
+                }
+                extract_json_body(&value).unwrap_or_else(|| {
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| trimmed.to_string())
+                })
+            }
+            Err(_) => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let clean = sanitize_terminal_text(&body);
+    let clean = clean.trim();
+    if clean.is_empty() {
+        bail!("empty content");
+    }
+    if clean.len() <= MAX_READ_BYTES {
+        Ok(clean.to_string())
+    } else {
+        let mut end = MAX_READ_BYTES;
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(format!("{}\n\n… (truncated)", &clean[..end]))
+    }
+}
+
+fn extract_json_body(value: &Value) -> Option<String> {
+    const BODY_PATHS: &[&str] = &[
+        "markdown",
+        "data.markdown",
+        "body.content",
+        "data.body.content",
+        "body",
+        "data.body",
+        "content",
+        "data.content",
+        "description",
+        "data.description",
+        "fields.description",
+        "text",
+        "data.text",
+        "summary",
+    ];
+    let raw = text(value, BODY_PATHS)?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('<') && trimmed.contains('>') {
+        non_blank(&strip_html(trimmed))
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Pulls every enabled + installed plugin concurrently (or only `only_plugin`), upserts the
@@ -1755,6 +1877,7 @@ mod tests {
                 command,
                 parser: GENERIC_PARSER.to_string(),
                 timeout_secs: None,
+                read_item: None,
             }),
         }
     }
@@ -1899,5 +2022,20 @@ mod tests {
             store.inbox_counts_by_plugin().unwrap().get("fake-ok"),
             Some(&2)
         );
+    }
+
+    #[test]
+    fn extract_readable_content_handles_markdown_json_html_and_ansi() {
+        let md = extract_readable_content("# Heading\n\nBody \u{1b}[31mtext\u{1b}[0m").unwrap();
+        assert_eq!(md, "# Heading\n\nBody text");
+
+        let html_json =
+            extract_readable_content(r#"{"body":{"content":"<p>Hello <b>WorkStack</b></p>"}}"#)
+                .unwrap();
+        assert!(html_json.contains("Hello"), "{html_json}");
+        assert!(!html_json.contains("<p>"), "{html_json}");
+
+        let err = extract_readable_content(r#"{"ok":false,"error":"token expired"}"#).unwrap_err();
+        assert!(err.to_string().contains("token expired"));
     }
 }
