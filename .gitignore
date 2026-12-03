@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# npm packaging
+node_modules/
+npm-debug.log*
+*.tgz
+npm/*/bin/
+
+# local release staging
+/dist-release/
+npm/*/LICENSE
