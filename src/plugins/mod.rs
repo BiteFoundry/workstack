@@ -26,8 +26,8 @@
 pub mod pull;
 
 pub use pull::{
-    is_auth_error, parse_plugin_json, pull_all_into_store, pull_plugin, PullReport,
-    DEFAULT_PULL_TIMEOUT_SECS,
+    is_auth_error, parse_plugin_json, pull_all_into_store, pull_plugin, read_plugin_item,
+    PullReport, DEFAULT_PULL_TIMEOUT_SECS, DEFAULT_READ_TIMEOUT_SECS,
 };
 
 use std::{
@@ -60,7 +60,7 @@ pub struct PluginTuiConfig {
     pub open_item: Option<Vec<String>>,
 }
 
-/// How to pull inbox items as JSON.
+/// How to pull inbox items as JSON and read individual items in-app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginInboxConfig {
     /// Program + args that print JSON to stdout (e.g. `["outlook", "mail", "--unread", "--json"]`).
@@ -70,6 +70,10 @@ pub struct PluginInboxConfig {
     /// Per-plugin pull timeout (defaults to [`DEFAULT_PULL_TIMEOUT_SECS`]).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Optional non-interactive command that prints a single item's Markdown/text/JSON body
+    /// for WorkStack's in-app Reader (`{source_ref}` is substituted).
+    #[serde(default)]
+    pub read_item: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,23 +299,61 @@ impl PluginRegistry {
         source_ref: &str,
     ) -> Option<(String, Vec<String>)> {
         let template = manifest.tui.open_item.as_ref()?;
-        let source_ref = source_ref.trim();
-        if source_ref.is_empty()
-            || source_ref.starts_with('-')
-            || source_ref.chars().any(char::is_control)
-        {
-            return None;
-        }
-        let (program, args) = template.split_first()?;
-        if program.trim().is_empty() {
-            return None;
-        }
-        let args = args
-            .iter()
-            .map(|arg| arg.replace(SOURCE_REF_PLACEHOLDER, source_ref))
-            .collect();
-        Some((resolve_program(program), args))
+        substitute_ref_command(template, source_ref)
     }
+
+    /// `(program, args)` that fetch one item's readable body for the in-app Reader.
+    ///
+    /// Uses `[inbox].read_item` when configured, falling back to `[tui].open_item` for custom
+    /// manifests. Normalizes Obsidian's `path::task` / `path:line` refs to the note path so
+    /// `bitefoundry-obsidian notes read` opens the note cleanly.
+    pub fn read_item_command(
+        manifest: &PluginManifest,
+        source_ref: &str,
+    ) -> Option<(String, Vec<String>)> {
+        let template = manifest
+            .inbox
+            .as_ref()
+            .and_then(|inbox| inbox.read_item.as_ref())
+            .or(manifest.tui.open_item.as_ref())?;
+        let normalized = normalize_read_ref(&manifest.id, source_ref);
+        substitute_ref_command(template, normalized)
+    }
+}
+
+fn normalize_read_ref<'a>(plugin_id: &str, source_ref: &'a str) -> &'a str {
+    let trimmed = source_ref.trim();
+    if plugin_id.eq_ignore_ascii_case("obsidian") {
+        let without_task = trimmed
+            .split_once("::")
+            .map_or(trimmed, |(path, _)| path.trim());
+        if let Some((path, line)) = without_task.rsplit_once(':') {
+            if !path.is_empty() && !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()) {
+                return path;
+            }
+        }
+        return without_task;
+    }
+    trimmed
+}
+
+fn substitute_ref_command(template: &[String], source_ref: &str) -> Option<(String, Vec<String>)> {
+    let source_ref = source_ref.trim();
+    if source_ref.is_empty()
+        || source_ref.starts_with('-')
+        || source_ref.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let (program, args) = template.split_first()?;
+    if program.trim().is_empty() {
+        return None;
+    }
+    let args = args
+        .iter()
+        .map(|arg| arg.replace(SOURCE_REF_PLACEHOLDER, source_ref))
+        .collect();
+    Some((resolve_program(program), args))
 }
 
 // -------------------------------------------------------------------------------------------
@@ -329,6 +371,7 @@ struct BuiltinSpec {
     tui: &'static [&'static str],
     open_item: Option<&'static [&'static str]>,
     inbox: &'static [&'static str],
+    read_item: Option<&'static [&'static str]>,
     parser: &'static str,
 }
 
@@ -351,6 +394,7 @@ impl BuiltinSpec {
                 command: owned(self.inbox),
                 parser: self.parser.to_string(),
                 timeout_secs: None,
+                read_item: self.read_item.map(owned),
             }),
         }
     }
@@ -368,6 +412,7 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["outlook"],
         open_item: Some(&["outlook", "read", SOURCE_REF_PLACEHOLDER]),
         inbox: &["outlook", "mail", "--unread", "--json"],
+        read_item: Some(&["outlook", "read", SOURCE_REF_PLACEHOLDER, "--cached"]),
         parser: "outlook",
     },
     BuiltinSpec {
@@ -381,6 +426,14 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["teams"],
         open_item: Some(&["teams", "read", SOURCE_REF_PLACEHOLDER]),
         inbox: &["teams", "chats", "--json"],
+        read_item: Some(&[
+            "teams",
+            "read",
+            SOURCE_REF_PLACEHOLDER,
+            "--cached",
+            "--limit",
+            "20",
+        ]),
         parser: "teams",
     },
     BuiltinSpec {
@@ -394,6 +447,14 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["linear"],
         open_item: Some(&["linear", "issues", "get", SOURCE_REF_PLACEHOLDER]),
         inbox: &["linear", "inbox", "--json"],
+        read_item: Some(&[
+            "linear",
+            "issues",
+            "get",
+            SOURCE_REF_PLACEHOLDER,
+            "--print",
+            "--no-color",
+        ]),
         parser: "linear",
     },
     BuiltinSpec {
@@ -407,6 +468,7 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["atlassian"],
         open_item: Some(&["atlassian", "view", SOURCE_REF_PLACEHOLDER]),
         inbox: &["atlassian", "issues", "--json"],
+        read_item: Some(&["atlassian", "view", SOURCE_REF_PLACEHOLDER]),
         parser: "atlassian",
     },
     BuiltinSpec {
@@ -420,6 +482,12 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["bitefoundry-obsidian"],
         open_item: None,
         inbox: &["bitefoundry-obsidian", "tasks", "--json"],
+        read_item: Some(&[
+            "bitefoundry-obsidian",
+            "notes",
+            "read",
+            SOURCE_REF_PLACEHOLDER,
+        ]),
         parser: "obsidian",
     },
     BuiltinSpec {
@@ -433,6 +501,14 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["notion"],
         open_item: None,
         inbox: &["notion", "pages", "list", "--json"],
+        read_item: Some(&[
+            "notion",
+            "pages",
+            "get",
+            SOURCE_REF_PLACEHOLDER,
+            "--format",
+            "md",
+        ]),
         parser: "notion",
     },
     BuiltinSpec {
@@ -446,6 +522,7 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["gdocs"],
         open_item: None,
         inbox: &["gdocs", "list", "--json"],
+        read_item: Some(&["gdocs", "get", SOURCE_REF_PLACEHOLDER]),
         parser: "gdocs",
     },
     BuiltinSpec {
@@ -459,6 +536,7 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["onenote"],
         open_item: None,
         inbox: &["onenote", "pages", "--json"],
+        read_item: Some(&["onenote", "read", SOURCE_REF_PLACEHOLDER]),
         parser: "onenote",
     },
     BuiltinSpec {
@@ -472,6 +550,7 @@ const BUILTINS: [BuiltinSpec; 9] = [
         tui: &["sharepoint"],
         open_item: None,
         inbox: &["sharepoint", "drives", "--json"],
+        read_item: None,
         parser: "sharepoint",
     },
 ];
@@ -509,6 +588,7 @@ struct InboxSection {
     command: Option<Vec<String>>,
     parser: Option<String>,
     timeout_secs: Option<u64>,
+    read_item: Option<Vec<String>>,
 }
 
 impl ManifestFile {
@@ -558,6 +638,10 @@ impl ManifestFile {
                     command,
                     parser,
                     timeout_secs: section.timeout_secs.filter(|secs| *secs > 0),
+                    read_item: section
+                        .read_item
+                        .map(clean_command)
+                        .filter(|cmd| !cmd.is_empty()),
                 })
             }
             None => None,
@@ -838,6 +922,34 @@ mod tests {
         assert!(PluginRegistry::open_item_command(&outlook, "").is_none());
         assert!(PluginRegistry::open_item_command(&outlook, "--delete-all").is_none());
         assert!(PluginRegistry::open_item_command(&outlook, "id\u{1b}[2J").is_none());
+    }
+
+    #[test]
+    fn read_item_commands_normalize_obsidian_and_support_builtins() {
+        let (_, outlook_args) =
+            PluginRegistry::read_item_command(&builtin("outlook"), "MSG-42").unwrap();
+        assert_eq!(outlook_args, vec!["read", "MSG-42", "--cached"]);
+
+        let (_, obs_args) = PluginRegistry::read_item_command(
+            &builtin("obsidian"),
+            "Projects/WorkStack.md::Ship v0.1.2",
+        )
+        .unwrap();
+        assert_eq!(obs_args, vec!["notes", "read", "Projects/WorkStack.md"]);
+
+        let (_, obs_line_args) =
+            PluginRegistry::read_item_command(&builtin("obsidian"), "Daily/2026-12-03.md:19")
+                .unwrap();
+        assert_eq!(obs_line_args, vec!["notes", "read", "Daily/2026-12-03.md"]);
+
+        let (_, notion_args) =
+            PluginRegistry::read_item_command(&builtin("notion"), "page-123").unwrap();
+        assert_eq!(
+            notion_args,
+            vec!["pages", "get", "page-123", "--format", "md"]
+        );
+
+        assert!(PluginRegistry::read_item_command(&builtin("sharepoint"), "drv-1").is_none());
     }
 
     #[test]

@@ -38,7 +38,7 @@ use crate::{
         DayReview, FocusBoard, InboxItem, InboxStatus, KeyResult, NewTask, Objective, Priority,
         Subtask, Task, TaskDetail, TaskPatch, TaskStatus, WeeklySummary,
     },
-    plugins::PluginRegistry,
+    plugins::{read_plugin_item, PluginRegistry, DEFAULT_READ_TIMEOUT_SECS},
     storage::WorkStore,
 };
 
@@ -80,6 +80,7 @@ pub fn raw_http_router(store: WorkStore, config: AppConfig) -> Router {
         .route("/api/v1/okr/{id}", delete(delete_objective))
         .route("/api/v1/kr/{id}/progress", post(set_kr_progress))
         .route("/api/v1/inbox", get(list_inbox).post(capture_inbox))
+        .route("/api/v1/inbox/{id}/content", get(inbox_content))
         .route("/api/v1/inbox/{id}/convert", post(convert_inbox))
         .route("/api/v1/inbox/{id}/dismiss", post(dismiss_inbox))
         .route("/api/v1/review", get(review_day))
@@ -476,6 +477,42 @@ async fn dismiss_inbox(
         .set_inbox_status(&id, InboxStatus::Dismissed, None)
         .map_err(write_err)?;
     Ok(Json(item))
+}
+
+async fn inbox_content(
+    State(api): State<ApiState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let Some(item) = api.store.get_inbox_item(&id).map_err(read_err)? else {
+        return Err(ApiError::not_found(format!("inbox item '{id}' not found")));
+    };
+    let registry = PluginRegistry::load(&api.config, &user_plugins_dir());
+    if let Some(status) = registry.get(&item.plugin_id) {
+        if status.installed
+            && PluginRegistry::read_item_command(&status.manifest, &item.source_ref).is_some()
+        {
+            if let Ok(content) = read_plugin_item(
+                &status.manifest,
+                &item.source_ref,
+                DEFAULT_READ_TIMEOUT_SECS,
+            )
+            .await
+            {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "id": item.id,
+                    "source": "plugin",
+                    "content": content,
+                })));
+            }
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "id": item.id,
+        "source": "summary",
+        "content": item.summary,
+    })))
 }
 
 async fn review_day(

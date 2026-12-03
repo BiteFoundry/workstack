@@ -26,9 +26,11 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep_until, Instant as TokioInstant};
 
 use crate::config::{config_dir, user_plugins_dir, workspace_db_path, AppConfig};
-use crate::plugins::{pull_all_into_store, PluginRegistry};
+use crate::plugins::{
+    pull_all_into_store, read_plugin_item, PluginRegistry, DEFAULT_READ_TIMEOUT_SECS,
+};
 use crate::storage::WorkStore;
-use crate::ui::state::PendingHandoff;
+use crate::ui::state::{PendingHandoff, PendingRead};
 use crate::ui::{self, AppState, Theme};
 
 /// Pull-spinner animation step.
@@ -143,12 +145,21 @@ struct PullDone {
     error: Option<String>,
 }
 
+/// Outcome of a background in-app reader fetch, applied on the UI thread.
+struct ReadDone {
+    request_id: u64,
+    plugin_id: String,
+    source_ref: String,
+    result: std::result::Result<String, String>,
+}
+
 async fn event_loop<B: Backend>(
     state: &mut AppState,
     screen: &mut Screen<B>,
     mut events: UnboundedReceiver<Event>,
 ) -> Result<()> {
     let (pull_tx, mut pulls) = unbounded_channel::<PullDone>();
+    let (read_tx, mut reads) = unbounded_channel::<ReadDone>();
     let mut backlog = TermEventBacklog::new();
     let mut next_refresh = refresh_deadline(state, Instant::now());
     let mut last_spin = Instant::now();
@@ -157,7 +168,7 @@ async fn event_loop<B: Backend>(
     }
 
     while !state.should_quit {
-        apply_side_effects(state, screen, &pull_tx);
+        apply_side_effects(state, screen, &pull_tx, &read_tx);
         if state.should_quit {
             break;
         }
@@ -174,9 +185,8 @@ async fn event_loop<B: Backend>(
             state.leader = None;
             screen.dirty = true;
         }
-        if state.plugin_pull_in_flight
-            && now.saturating_duration_since(last_spin) >= SPINNER_INTERVAL
-        {
+        let spinning = state.plugin_pull_in_flight || state.reader_in_flight;
+        if spinning && now.saturating_duration_since(last_spin) >= SPINNER_INTERVAL {
             state.spinner_frame = state.spinner_frame.wrapping_add(1);
             last_spin = now;
             screen.dirty = true;
@@ -203,7 +213,7 @@ async fn event_loop<B: Backend>(
             None
         };
         let deadline = next_loop_deadline(
-            state.plugin_pull_in_flight,
+            spinning,
             SPINNER_INTERVAL,
             state.toasts.next_expiry(),
             state
@@ -229,6 +239,10 @@ async fn event_loop<B: Backend>(
             }
             Some(done) = pulls.recv() => {
                 apply_pull(state, done);
+                screen.dirty = true;
+            }
+            Some(done) = reads.recv() => {
+                state.finish_read(done.request_id, done.plugin_id, done.source_ref, done.result);
                 screen.dirty = true;
             }
             () = wait_for(deadline) => {}
@@ -295,11 +309,12 @@ fn handle_event(state: &mut AppState, event: Event) {
     }
 }
 
-/// Spawns pulls, native app handoffs and workspace switches requested by the UI.
+/// Spawns pulls, reader fetches, native app handoffs and workspace switches requested by the UI.
 fn apply_side_effects<B: Backend>(
     state: &mut AppState,
     screen: &mut Screen<B>,
     pull_tx: &UnboundedSender<PullDone>,
+    read_tx: &UnboundedSender<ReadDone>,
 ) {
     if let Some(handoff) = state.pending_handoff.take() {
         screen.handoff(state, handoff);
@@ -311,6 +326,56 @@ fn apply_side_effects<B: Backend>(
     if let Some(only) = state.pending_pull.take() {
         spawn_pull(state, only, pull_tx.clone());
         screen.dirty = true;
+    }
+    if let Some(req) = state.pending_read.take() {
+        spawn_read(state, req, read_tx.clone());
+        screen.dirty = true;
+    }
+}
+
+/// Runs `read_plugin_item` off the UI thread so slow CLIs never freeze scrolling or input.
+fn spawn_read(state: &mut AppState, req: PendingRead, tx: UnboundedSender<ReadDone>) {
+    let manifest = state
+        .plugins
+        .get(&req.plugin_id)
+        .map(|status| status.manifest.clone());
+    let Some(manifest) = manifest else {
+        state.finish_read(
+            req.request_id,
+            req.plugin_id,
+            req.source_ref,
+            Err(format!("plugin `{}` not found", req.label)),
+        );
+        return;
+    };
+    let request_id = req.request_id;
+    let plugin_id = req.plugin_id.clone();
+    let source_ref = req.source_ref.clone();
+    let spawned = thread::Builder::new()
+        .name("workstack-read".to_string())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime
+                    .block_on(read_plugin_item(
+                        &manifest,
+                        &req.source_ref,
+                        DEFAULT_READ_TIMEOUT_SECS,
+                    ))
+                    .map_err(|err| format!("{err:#}")),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(ReadDone {
+                request_id: req.request_id,
+                plugin_id: req.plugin_id,
+                source_ref: req.source_ref,
+                result,
+            });
+        });
+    if let Err(err) = spawned {
+        state.finish_read(request_id, plugin_id, source_ref, Err(err.to_string()));
     }
 }
 

@@ -156,6 +156,38 @@ pub struct PendingHandoff {
     pub args: Vec<String>,
 }
 
+/// Non-blocking in-app reader fetch executed by `tui.rs` off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRead {
+    pub request_id: u64,
+    pub plugin_id: String,
+    pub source_ref: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaderTarget {
+    Inbox(String),
+    Task(String),
+}
+
+/// Full-pane in-app Reader overlay (`Enter` / double-click) — never auto-navigates out of `ws`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderState {
+    pub target: ReaderTarget,
+    pub item_id: String,
+    pub title: String,
+    pub plugin_id: Option<String>,
+    pub source_ref: Option<String>,
+    pub source_url: Option<String>,
+    pub meta: String,
+    pub body: String,
+    pub loading: bool,
+    pub note: Option<String>,
+    pub request_id: u64,
+    pub scroll: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PromptKind {
     Checkin,
@@ -228,6 +260,7 @@ pub enum ModalState {
         spec: ConfirmSpec,
         target: DeleteTarget,
     },
+    Reader(Box<ReaderState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +298,9 @@ pub enum HitTarget {
     InspectorDetails,
     InspectorStep(usize),
     InspectorSource,
+    InspectorOpenApp,
+    InspectorOpenUrl,
+    ReaderAction(ActionId),
     Hint(ActionId),
     ModalRow(usize),
     ConfirmOk,
@@ -411,6 +447,10 @@ pub struct AppState {
     pub plugin_pull_in_flight: bool,
     pub pending_pull: Option<Option<String>>,
     pub pending_handoff: Option<PendingHandoff>,
+    pub reader_cache: HashMap<(String, String), String>,
+    pub pending_read: Option<PendingRead>,
+    pub reader_in_flight: bool,
+    pub reader_request_seq: u64,
 
     pub undo_stack: Vec<UndoAction>,
     pub modal: Option<ModalState>,
@@ -497,6 +537,10 @@ impl AppState {
             plugin_pull_in_flight: false,
             pending_pull: None,
             pending_handoff: None,
+            reader_cache: HashMap::new(),
+            pending_read: None,
+            reader_in_flight: false,
+            reader_request_seq: 0,
             undo_stack: Vec::new(),
             modal: None,
             leader: None,
@@ -1893,7 +1937,7 @@ impl AppState {
         }
     }
 
-    /// `Enter` on a task: native app handoff when available, else the OS browser.
+    /// Explicit `o` / `[App]` handoff on a task: native app TUI when available, else OS browser.
     pub fn open_task_source(&mut self, task: &Task) -> bool {
         self.open_source(
             task.source_plugin.as_deref(),
@@ -1903,6 +1947,7 @@ impl AppState {
         )
     }
 
+    /// Explicit `o` / `[App]` handoff on an inbox item: native app TUI when available, else URL.
     pub fn open_inbox_item(&mut self, item: &InboxItem) -> bool {
         self.open_source(
             Some(&item.plugin_id),
@@ -1912,6 +1957,225 @@ impl AppState {
         )
     }
 
+    /// `Enter` / double-click on an inbox item: opens the in-app Reader overlay immediately
+    /// with the cached summary, then enriches with `read_item` in the background if available.
+    pub fn open_inbox_reader(&mut self, item: &InboxItem) {
+        let (glyph, app_name) = self.plugin_label(&item.plugin_id);
+        let mut meta_parts = vec![
+            format!("{glyph} {app_name}"),
+            item.id.clone(),
+            item.status.as_str().to_string(),
+        ];
+        if !item.source_ref.trim().is_empty() && item.source_ref != item.title {
+            meta_parts.push(item.source_ref.clone());
+        }
+        let meta = meta_parts.join(" · ");
+        let fallback_body = if item.summary.trim().is_empty() {
+            "No saved summary yet.".to_string()
+        } else {
+            item.summary.clone()
+        };
+
+        let (body, loading, note, request_id) = self.resolve_reader_content(
+            Some(&item.plugin_id),
+            Some(&item.source_ref),
+            fallback_body,
+        );
+
+        self.modal = Some(ModalState::Reader(Box::new(ReaderState {
+            target: ReaderTarget::Inbox(item.id.clone()),
+            item_id: item.id.clone(),
+            title: item.title.clone(),
+            plugin_id: Some(item.plugin_id.clone()),
+            source_ref: (!item.source_ref.trim().is_empty()).then(|| item.source_ref.clone()),
+            source_url: item.source_url.clone(),
+            meta,
+            body,
+            loading,
+            note,
+            request_id,
+            scroll: 0,
+        })));
+    }
+
+    /// `Enter` / double-click on a task: opens the in-app Reader overlay with the task's
+    /// Markdown details (and fetches linked plugin content in the background if detail is empty).
+    pub fn open_task_reader(&mut self, task: &Task) {
+        let mut meta_parts = vec![
+            task.id.clone(),
+            task.status.label().to_string(),
+            task.priority.as_str().to_string(),
+        ];
+        if let Some(due) = task.due.as_deref() {
+            meta_parts.push(format!("due {due}"));
+        }
+        if let Some(pid) = task.source_plugin.as_deref() {
+            let (glyph, name) = self.plugin_label(pid);
+            meta_parts.push(format!("{glyph} {name}"));
+        }
+        let meta = meta_parts.join(" · ");
+
+        let mut sections = Vec::new();
+        if !task.detail.trim().is_empty() {
+            sections.push(task.detail.trim().to_string());
+        }
+        if let Some(detail) = self
+            .selected_task_detail
+            .as_ref()
+            .filter(|d| d.task.id == task.id)
+        {
+            if !detail.subtasks.is_empty() {
+                let mut steps = String::from("## Steps\n");
+                for step in &detail.subtasks {
+                    let mark = if step.done { "x" } else { " " };
+                    steps.push_str(&format!("- [{mark}] {}\n", step.title));
+                }
+                sections.push(steps.trim_end().to_string());
+            }
+        }
+        let has_local_detail = !task.detail.trim().is_empty();
+        let fallback_body = if sections.is_empty() {
+            "No details yet. Press `e` to write Markdown notes.".to_string()
+        } else {
+            sections.join("\n\n")
+        };
+
+        let (body, loading, note, request_id) = if !has_local_detail && task.source_plugin.is_some()
+        {
+            self.resolve_reader_content(
+                task.source_plugin.as_deref(),
+                task.source_ref.as_deref(),
+                fallback_body,
+            )
+        } else {
+            (fallback_body, false, None, 0)
+        };
+
+        self.modal = Some(ModalState::Reader(Box::new(ReaderState {
+            target: ReaderTarget::Task(task.id.clone()),
+            item_id: task.id.clone(),
+            title: task.title.clone(),
+            plugin_id: task.source_plugin.clone(),
+            source_ref: task.source_ref.clone(),
+            source_url: task.source_url.clone(),
+            meta,
+            body,
+            loading,
+            note,
+            request_id,
+            scroll: 0,
+        })));
+    }
+
+    fn resolve_reader_content(
+        &mut self,
+        plugin_id: Option<&str>,
+        source_ref: Option<&str>,
+        fallback_body: String,
+    ) -> (String, bool, Option<String>, u64) {
+        let (Some(pid), Some(sref)) = (
+            plugin_id,
+            source_ref.map(str::trim).filter(|s| !s.is_empty()),
+        ) else {
+            return (fallback_body, false, None, 0);
+        };
+        let key = (pid.to_string(), sref.to_string());
+        if let Some(cached) = self.reader_cache.get(&key) {
+            return (cached.clone(), false, None, 0);
+        }
+        let Some(status) = self.plugins.get(pid) else {
+            return (fallback_body, false, None, 0);
+        };
+        if !status.installed {
+            let note = format!(
+                "{} isn't installed on PATH — showing saved preview",
+                status.manifest.name
+            );
+            return (fallback_body, false, Some(note), 0);
+        }
+        if PluginRegistry::read_item_command(&status.manifest, sref).is_none() {
+            return (fallback_body, false, None, 0);
+        }
+        self.reader_request_seq = self.reader_request_seq.wrapping_add(1).max(1);
+        let request_id = self.reader_request_seq;
+        self.reader_in_flight = true;
+        self.pending_read = Some(PendingRead {
+            request_id,
+            plugin_id: status.manifest.id.clone(),
+            source_ref: sref.to_string(),
+            label: status.manifest.name.clone(),
+        });
+        (fallback_body, true, None, request_id)
+    }
+
+    /// Applies the result of a background in-app reader fetch.
+    pub fn finish_read(
+        &mut self,
+        request_id: u64,
+        plugin_id: String,
+        source_ref: String,
+        result: std::result::Result<String, String>,
+    ) {
+        if request_id == self.reader_request_seq {
+            self.reader_in_flight = false;
+        }
+        match result {
+            Ok(content) => {
+                self.reader_cache
+                    .insert((plugin_id, source_ref), content.clone());
+                if let Some(ModalState::Reader(reader)) = self.modal.as_mut() {
+                    if reader.request_id == request_id {
+                        reader.body = content;
+                        reader.loading = false;
+                        reader.note = None;
+                    }
+                }
+            }
+            Err(reason) => {
+                if let Some(ModalState::Reader(reader)) = self.modal.as_mut() {
+                    if reader.request_id == request_id {
+                        reader.loading = false;
+                        reader.note = Some(format!("Showing saved summary · {reason}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explicit `O`: opens the selected item's external web URL in the OS browser.
+    pub fn open_selected_url(&mut self) -> bool {
+        let inspector = self.pane_focus == PaneFocus::Inspector;
+        let (url, label) = if self.active_view == ActiveView::Inbox
+            && !(inspector && self.selected_task_detail.is_some())
+        {
+            match self.selected_inbox() {
+                Some(item) => (item.source_url.clone(), item.id.clone()),
+                None => {
+                    self.toasts.info("Select an item to open its web URL");
+                    return false;
+                }
+            }
+        } else {
+            match self.selected_task() {
+                Some(task) => (task.source_url.clone(), task.id.clone()),
+                None => {
+                    self.toasts.info("Select an item to open its web URL");
+                    return false;
+                }
+            }
+        };
+        match url.as_deref().filter(|u| is_openable_url(u)) {
+            Some(valid) => {
+                self.open_url(valid);
+                true
+            }
+            None => {
+                self.toasts.info(format!("{label} has no web URL to open"));
+                false
+            }
+        }
+    }
+
     fn open_source(
         &mut self,
         plugin: Option<&str>,
@@ -1919,13 +2183,18 @@ impl AppState {
         url: Option<&str>,
         label: &str,
     ) -> bool {
-        // Focus the item when the app supports it, else open the app's own TUI.
+        // Built-in BiteFoundry apps launch their interactive TUI (`tui_command`); custom
+        // plugins honor `open_item` first, then fall back to `tui_command`.
         let native = plugin
             .and_then(|pid| self.plugins.get(pid))
             .and_then(|status| {
-                let (program, args) = source_ref
-                    .and_then(|sref| PluginRegistry::open_item_command(&status.manifest, sref))
-                    .or_else(|| PluginRegistry::tui_command(&status.manifest))?;
+                let (program, args) = if status.builtin {
+                    PluginRegistry::tui_command(&status.manifest)?
+                } else {
+                    source_ref
+                        .and_then(|sref| PluginRegistry::open_item_command(&status.manifest, sref))
+                        .or_else(|| PluginRegistry::tui_command(&status.manifest))?
+                };
                 Some((PluginRow::from_status(status, 0, true), program, args))
             });
         let url = url.filter(|u| is_openable_url(u));
