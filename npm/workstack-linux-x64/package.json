@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/workstack-linux-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt bitefoundry-workstack binary for Linux x64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/workstack.git",
+    "directory": "npm/workstack-linux-x64"
+  },
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ]
+}

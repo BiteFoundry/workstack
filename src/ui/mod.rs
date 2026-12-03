@@ -1,0 +1,376 @@
+//! WorkStack 3-pane Emerald TUI multiplexer.
+//!
+//! * [`state`] — cached snapshots plus one-keypress, undoable mutations.
+//! * [`input`] — keyboard / mouse / paste routing (the only confirmation is hard delete).
+//! * [`render`] — Ratatui painting with the shared BiteFoundry chrome and mouse primitives.
+//! * [`actions`] — the action registry behind keymaps, which-key popups, hints and Help.
+//! * [`theme`] — Emerald `#34D399` brand overlay on `bitefoundry-theme` palettes.
+//!
+//! The terminal loop lives in [`crate::tui`].
+
+pub mod actions;
+pub mod input;
+pub mod render;
+pub mod state;
+pub mod theme;
+
+pub use actions::{ActionId, ActionScope, REGISTRY, WORKSTACK_ACTIONS};
+pub use input::{dispatch, handle_key, handle_mouse, handle_paste};
+pub use render::{draw, INSPECTOR_HIDE_BELOW, SIDEBAR_HIDE_BELOW};
+pub use state::{ActiveView, AppState, PaneFocus};
+pub use theme::{Theme, DEFAULT_THEME_ID, EMERALD_BRAND};
+
+#[cfg(test)]
+mod tests {
+    use bitefoundry_tui_chrome::IconSet;
+    use chrono::Duration;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::models::{Priority, TaskStatus};
+    use crate::storage::{seed_demo_workspace, WorkStore};
+    use crate::ui::state::{fmt_day, today, ModalState};
+
+    const SIZES: [(u16, u16); 2] = [(120, 36), (72, 24)];
+
+    fn demo_state() -> AppState {
+        let store = WorkStore::open_in_memory().expect("in-memory store");
+        seed_demo_workspace(&store, today()).expect("seed demo");
+        AppState::new(
+            store,
+            AppConfig::default(),
+            "demo",
+            true,
+            Theme::default(),
+            IconSet::unicode(),
+        )
+    }
+
+    fn terminal(width: u16, height: u16) -> Terminal<TestBackend> {
+        let backend = TestBackend::new(width, height);
+        Terminal::new(backend).expect("test terminal")
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Presses one character key (uppercase letters carry `SHIFT`, like a real terminal).
+    fn press(state: &mut AppState, ch: char) {
+        let mods = if ch.is_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        handle_key(state, KeyEvent::new(KeyCode::Char(ch), mods));
+    }
+
+    fn type_text(state: &mut AppState, text: &str) {
+        for ch in text.chars() {
+            press(state, ch);
+        }
+    }
+
+    /// Draws one frame and returns the screen as newline-separated rows.
+    fn render(terminal: &mut Terminal<TestBackend>, state: &mut AppState) -> String {
+        terminal.draw(|f| draw(f, state)).expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    }
+
+    /// Column where `needle` (ASCII) starts on `row` of the last rendered frame.
+    fn find_cell(terminal: &Terminal<TestBackend>, row: u16, needle: &str) -> Option<u16> {
+        let buf = terminal.backend().buffer();
+        let len = u16::try_from(needle.len()).ok()?;
+        (0..buf.area.width.saturating_sub(len)).find(|&x| {
+            let text: String = (x..x + len).map(|cx| buf[(cx, row)].symbol()).collect();
+            text == needle
+        })
+    }
+
+    fn has_toast(state: &AppState, needle: &str) -> bool {
+        state
+            .toasts
+            .visible()
+            .iter()
+            .any(|toast| toast.message.contains(needle))
+    }
+
+    #[test]
+    fn all_views_render_at_wide_and_narrow_sizes() {
+        for (width, height) in SIZES {
+            let mut state = demo_state();
+            let mut term = terminal(width, height);
+            for view in ActiveView::ALL {
+                state.set_view(view);
+                let screen = render(&mut term, &mut state);
+                let ctx = format!("{view:?} at {width}x{height}:\n{screen}");
+                assert!(state.pane_rects.main.width > 0, "main pane missing: {ctx}");
+                assert_eq!(
+                    state.pane_rects.inspector.width > 0,
+                    width >= INSPECTOR_HIDE_BELOW,
+                    "inspector visibility: {ctx}"
+                );
+                assert_eq!(
+                    state.pane_rects.sidebar.width > 0,
+                    width >= SIDEBAR_HIDE_BELOW,
+                    "sidebar visibility: {ctx}"
+                );
+                assert!(screen.contains("WORKSTACK"), "sidebar rail: {ctx}");
+                if width >= 120 {
+                    assert!(screen.contains("OKRs"), "tab strip: {ctx}");
+                    assert!(screen.contains("DEMO"), "demo badge: {ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn done_then_undo_restores_status_without_any_modal() {
+        let mut state = demo_state();
+        let id = state.selected_task_id().expect("selected task");
+        let before = state.find_task(&id).expect("selected task").status;
+        assert_ne!(before, TaskStatus::Done);
+
+        press(&mut state, 'd');
+        assert!(
+            state.modal.is_none(),
+            "completing never asks for confirmation"
+        );
+        assert_eq!(
+            state.find_task(&id).map(|t| t.status),
+            Some(TaskStatus::Done)
+        );
+        assert_eq!(state.undo_stack.len(), 1);
+
+        press(&mut state, 'u');
+        assert!(state.modal.is_none());
+        assert_eq!(state.find_task(&id).map(|t| t.status), Some(before));
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn completing_a_blocked_task_succeeds_with_a_friendly_note() {
+        let mut state = demo_state();
+        let blocked = state
+            .focus
+            .blocked
+            .first()
+            .map(|item| item.task.id.clone())
+            .expect("demo seeds a blocked task");
+        state.select_task(&blocked);
+        assert_eq!(state.selected_task_id().as_deref(), Some(blocked.as_str()));
+
+        press(&mut state, 'd');
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state.find_task(&blocked).map(|t| t.status),
+            Some(TaskStatus::Done)
+        );
+        assert!(has_toast(
+            &state,
+            &format!("Completed {blocked} (note: blocker")
+        ));
+        assert!(has_toast(&state, "still open"));
+    }
+
+    #[test]
+    fn hard_delete_opens_confirm_and_only_shift_y_deletes() {
+        let mut state = demo_state();
+        let id = state.selected_task_id().expect("selected task");
+
+        press(&mut state, 'D');
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::ConfirmDelete { .. })
+        ));
+        press(&mut state, 'y');
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert!(
+            matches!(state.modal, Some(ModalState::ConfirmDelete { .. })),
+            "lowercase y and Enter must not confirm a destructive delete"
+        );
+        assert!(state.find_task(&id).is_some());
+
+        press(&mut state, 'Y');
+        assert!(state.modal.is_none());
+        assert!(state.find_task(&id).is_none());
+        assert!(state.store.get_task(&id).expect("store query").is_none());
+    }
+
+    #[test]
+    fn delete_key_confirm_can_be_cancelled() {
+        let mut state = demo_state();
+        let id = state.selected_task_id().expect("selected task");
+        handle_key(&mut state, key(KeyCode::Delete));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::ConfirmDelete { .. })
+        ));
+        press(&mut state, 'n');
+        assert!(state.modal.is_none());
+        assert!(state.find_task(&id).is_some());
+        assert!(has_toast(&state, &format!("Kept {id}")));
+    }
+
+    #[test]
+    fn quick_add_parses_korean_and_english_shorthand() {
+        let mut state = demo_state();
+        press(&mut state, 'a');
+        assert!(matches!(state.modal, Some(ModalState::QuickAdd { .. })));
+
+        type_text(&mut state, "Ship release notes !P1 @내일 #Docs ~45m");
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert!(
+            state.modal.is_none(),
+            "Quick Add closes after creating the task"
+        );
+
+        let tasks = state.store.list_tasks(None).expect("list tasks");
+        let task = tasks
+            .iter()
+            .find(|t| t.title == "Ship release notes")
+            .expect("quick-added task exists");
+        assert_eq!(task.priority, Priority::P1);
+        let tomorrow = fmt_day(today() + Duration::days(1));
+        assert_eq!(task.due.as_deref(), Some(tomorrow.as_str()));
+        assert_eq!(task.estimate_minutes, Some(45));
+        assert_eq!(task.tags, ["docs"]);
+        assert_eq!(state.selected_task_id().as_deref(), Some(task.id.as_str()));
+    }
+
+    #[test]
+    fn inbox_convert_and_dismiss_are_undoable() {
+        let mut state = demo_state();
+        press(&mut state, '3');
+        assert_eq!(state.active_view, ActiveView::Inbox);
+        let start = state.total_inbox_count();
+        assert!(start >= 2, "demo seeds several inbox items");
+        let tasks_before = state.store.list_tasks(None).expect("list tasks").len();
+
+        press(&mut state, 'c');
+        assert!(state.modal.is_none());
+        assert_eq!(state.total_inbox_count(), start - 1);
+        let tasks_after = state.store.list_tasks(None).expect("list tasks").len();
+        assert_eq!(tasks_after, tasks_before + 1, "convert creates a task");
+
+        press(&mut state, 'x');
+        assert!(state.modal.is_none());
+        assert_eq!(state.total_inbox_count(), start - 2);
+
+        press(&mut state, 'u');
+        assert_eq!(state.total_inbox_count(), start - 1);
+        press(&mut state, 'u');
+        assert_eq!(state.total_inbox_count(), start);
+        assert!(state.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn theme_picker_live_previews_and_esc_reverts() {
+        let mut state = demo_state();
+        let original = state.theme.clone();
+        let mut term = terminal(120, 36);
+
+        press(&mut state, 'T');
+        assert!(matches!(state.modal, Some(ModalState::ThemePicker { .. })));
+        render(&mut term, &mut state);
+
+        handle_key(&mut state, key(KeyCode::Down));
+        if state.theme.theme_id == original.theme_id {
+            handle_key(&mut state, key(KeyCode::Up));
+        }
+        assert_ne!(
+            state.theme.theme_id, original.theme_id,
+            "moving the picker selection previews the theme live"
+        );
+        render(&mut term, &mut state);
+
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state.theme, original,
+            "Esc restores the exact original theme"
+        );
+    }
+
+    #[test]
+    fn every_modal_renders_at_wide_and_narrow_sizes() {
+        for (width, height) in SIZES {
+            let mut state = demo_state();
+            let mut term = terminal(width, height);
+            for opener in ['a', '/', '?', 'T', 'D'] {
+                press(&mut state, opener);
+                assert!(state.modal.is_some(), "{opener} opens a modal");
+                let screen = render(&mut term, &mut state);
+                assert!(
+                    state.pane_rects.modal.width > 0,
+                    "{opener} modal at {width}x{height}:\n{screen}"
+                );
+                handle_key(&mut state, key(KeyCode::Esc));
+                assert!(state.modal.is_none(), "Esc closes the {opener} modal");
+            }
+        }
+    }
+
+    #[test]
+    fn leader_chord_switches_views() {
+        let mut state = demo_state();
+        press(&mut state, 'g');
+        assert!(state.leader.is_some());
+        let mut term = terminal(120, 36);
+        render(&mut term, &mut state);
+        press(&mut state, 'i');
+        assert!(state.leader.is_none());
+        assert_eq!(state.active_view, ActiveView::Inbox);
+    }
+
+    #[test]
+    fn clicking_a_tab_switches_view() {
+        let mut state = demo_state();
+        let mut term = terminal(120, 36);
+        render(&mut term, &mut state);
+        let column = find_cell(&term, 0, "Board").expect("Board tab");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut state, click);
+        assert_eq!(state.active_view, ActiveView::Board);
+    }
+
+    #[test]
+    fn paste_outside_a_field_opens_prefilled_quick_add() {
+        let mut state = demo_state();
+        handle_paste(&mut state, "Call 김 대리 @오늘");
+        let Some(ModalState::QuickAdd { input, .. }) = &state.modal else {
+            panic!("expected Quick Add, got {:?}", state.modal);
+        };
+        assert_eq!(input, "Call 김 대리 @오늘");
+    }
+
+    #[test]
+    fn rendered_text_is_sanitized() {
+        let mut state = demo_state();
+        assert!(state.create_quick_task("Evil \u{1b}[31mred\u{7} title"));
+        for (width, height) in SIZES {
+            let mut term = terminal(width, height);
+            let screen = render(&mut term, &mut state);
+            assert!(!screen.contains('\u{1b}'), "ESC leaked at {width}x{height}");
+            assert!(!screen.contains('\u{7}'), "BEL leaked at {width}x{height}");
+        }
+    }
+}

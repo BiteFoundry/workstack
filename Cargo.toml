@@ -1,0 +1,76 @@
+[package]
+name = "workstack-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Work App Multiplexer & personal execution hub for knowledge work — Focus, Board, Unified Plugin Inbox, Review, OKRs, CLI, TUI, HTTP API & MCP"
+license = "MIT"
+repository = "https://github.com/BiteFoundry/workstack"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/bitefoundry-workstack-{ version }-{ target }.{ archive-format }"
+pkg-fmt = "tgz"
+bin-dir = "bitefoundry-workstack{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[lib]
+name = "workstack_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bitefoundry-workstack"
+path = "src/main.rs"
+
+[features]
+default = []
+
+[dependencies]
+anyhow = "1"
+arboard = "3"
+axum = "0.8"
+bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10", default-features = false }
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10", default-features = false, features = ["cli", "updater"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10" }
+bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10", features = ["bundled"] }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.6.10" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+open = "5"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+unicode-width = "0.2"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = 0
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

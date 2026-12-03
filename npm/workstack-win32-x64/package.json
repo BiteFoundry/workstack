@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/workstack-win32-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt bitefoundry-workstack binary for Windows x64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/workstack.git",
+    "directory": "npm/workstack-win32-x64"
+  },
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ]
+}
