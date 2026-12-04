@@ -271,6 +271,7 @@ fn reader_state(with_url: bool) -> AppState {
         source_url: with_url.then(|| "https://example.com/mail/1".to_string()),
         title: "Quarterly planning notes".into(),
         summary: "## Agenda\n- Review OKRs\n- Plan the **v0.2** release\n\nSee the [doc](https://example.com/doc).".into(),
+        activity: None,
     };
     state
         .store

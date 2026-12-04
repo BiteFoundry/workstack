@@ -90,6 +90,7 @@ fn teams_chats_use_conv_key_and_last_message_fields() {
         &["Alex Park", "3 unread", "Beta notice & timeline"],
     );
     assert!(items[0].source_url.is_some());
+    assert_eq!(items[0].activity.as_deref(), Some("1764748800000"));
 
     assert_eq!(
         items[1].source_ref,
@@ -98,6 +99,7 @@ fn teams_chats_use_conv_key_and_last_message_fields() {
     assert_eq!(items[1].title, "Mina Choi");
     assert_contains(&items[1].summary, &["Mina Choi", "ping"]);
     assert!(items[1].source_url.is_none());
+    assert_eq!(items[1].activity.as_deref(), Some("1764750600000"));
 
     let teams = builtin_manifests()
         .into_iter()
@@ -127,6 +129,10 @@ fn linear_notifications_cover_issue_and_subject_rows() {
         "ENG-142 Fix flicker when resizing the board"
     );
     assert_contains(&items[0].summary, &["Assigned to you", "Mina Choi"]);
+    assert_eq!(
+        items[0].activity.as_deref(),
+        Some("4b1c8e2a-6f0d-4c39-9a51-2e7d5c0b9f11")
+    );
 
     assert_eq!(items[1].source_ref, "9d2e7f40-1a3b-4c5d-8e6f-7a8b9c0d1e2f");
     assert_eq!(items[1].title, "Delta sync design");

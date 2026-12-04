@@ -1011,8 +1011,11 @@ impl WorkStore {
     ///
     /// New items land in `inbox`; existing items get fresh `title` / `summary` / `source_url`
     /// (bumping `updated_at` only when one changed) while their `fetched_at` (inbox order),
-    /// triage `status` and `linked_task_id` are preserved.
-    /// Returns the number of newly inserted items.
+    /// triage `status` and `linked_task_id` are preserved. When a `dismissed` item arrives with
+    /// a different non-empty `activity` marker (e.g. a newer Teams `last_msg_id` or Linear
+    /// notification id), it resurfaces to `inbox` with a fresh `fetched_at`; `converted` and
+    /// `linked` items never lose their task link.
+    /// Returns the number of items newly added or resurfaced into the inbox.
     pub fn upsert_plugin_inbox_items(&self, items: &[PulledInboxItem]) -> Result<usize> {
         if items.is_empty() {
             return Ok(0);
@@ -1033,22 +1036,45 @@ impl WorkStore {
                 };
                 let summary = item.summary.trim();
                 let source_url = clean_url(item.source_url.as_deref());
-                let existing: Option<String> = tx
+                let activity = item
+                    .activity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let existing: Option<(String, String, Option<String>)> = tx
                     .query_row(
-                        "SELECT id FROM inbox_items WHERE plugin_id = ?1 AND source_ref = ?2",
+                        "SELECT id, status, activity FROM inbox_items \
+                         WHERE plugin_id = ?1 AND source_ref = ?2",
                         params![plugin_id, source_ref],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
                 let id = match existing {
-                    Some(id) => {
-                        tx.execute(
-                            "UPDATE inbox_items SET title = ?2, summary = ?3, source_url = ?4, \
-                             updated_at = CASE WHEN title IS ?2 AND summary IS ?3 \
-                                AND source_url IS ?4 THEN updated_at ELSE ?5 END \
-                             WHERE id = ?1",
-                            params![id, title, summary, source_url, now],
-                        )?;
+                    Some((id, status, prev_activity)) => {
+                        let resurface = status == InboxStatus::Dismissed.as_str()
+                            && match (prev_activity.as_deref(), activity) {
+                                (Some(prev), Some(next)) => prev != next,
+                                _ => false,
+                            };
+                        if resurface {
+                            tx.execute(
+                                "UPDATE inbox_items SET title = ?2, summary = ?3, \
+                                 source_url = ?4, status = 'inbox', linked_task_id = NULL, \
+                                 fetched_at = ?5, updated_at = ?5, activity = ?6 \
+                                 WHERE id = ?1",
+                                params![id, title, summary, source_url, now, activity],
+                            )?;
+                            inserted += 1;
+                        } else {
+                            tx.execute(
+                                "UPDATE inbox_items SET title = ?2, summary = ?3, \
+                                 source_url = ?4, activity = COALESCE(?6, activity), \
+                                 updated_at = CASE WHEN title IS ?2 AND summary IS ?3 \
+                                    AND source_url IS ?4 THEN updated_at ELSE ?5 END \
+                                 WHERE id = ?1",
+                                params![id, title, summary, source_url, now, activity],
+                            )?;
+                        }
                         id
                     }
                     None => {
@@ -1057,9 +1083,13 @@ impl WorkStore {
                         next_number += 1;
                         tx.execute(
                             "INSERT INTO inbox_items (id, plugin_id, source_ref, source_url, \
-                             title, summary, status, linked_task_id, fetched_at, updated_at) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'inbox', NULL, ?7, ?7)",
-                            params![id, plugin_id, source_ref, source_url, title, summary, now],
+                             title, summary, status, linked_task_id, fetched_at, updated_at, \
+                             activity) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'inbox', NULL, ?7, ?7, ?8)",
+                            params![
+                                id, plugin_id, source_ref, source_url, title, summary, now,
+                                activity
+                            ],
                         )?;
                         inserted += 1;
                         id
@@ -2019,6 +2049,7 @@ mod tests {
             source_url: Some(format!("https://example.com/{source_ref}")),
             title: title.into(),
             summary: format!("summary of {title}"),
+            activity: None,
         }
     }
 
@@ -2661,6 +2692,100 @@ mod tests {
         assert_eq!(quick_task(&s, "After upgrade").id, "T-0006");
         let item = s.add_manual_inbox("Manual", "", None).unwrap();
         assert_eq!(item.id, "C-0004");
+    }
+
+    #[test]
+    fn dismissed_item_resurfaces_on_new_activity_while_converted_stays_converted() {
+        let s = store();
+        let mut chat = pulled("teams", "chat:19:release", "Release sync");
+        chat.activity = Some("100".into());
+        let mut converted = pulled("linear", "ENG-142", "Fix resize");
+        converted.activity = Some("notif-1".into());
+        assert_eq!(
+            s.upsert_plugin_inbox_items(&[chat.clone(), converted.clone()])
+                .unwrap(),
+            2
+        );
+
+        let rows = s.list_inbox(None, false).unwrap();
+        let chat_id = rows
+            .iter()
+            .find(|i| i.plugin_id == "teams")
+            .unwrap()
+            .id
+            .clone();
+        let lin_id = rows
+            .iter()
+            .find(|i| i.plugin_id == "linear")
+            .unwrap()
+            .id
+            .clone();
+
+        s.set_inbox_status(&chat_id, InboxStatus::Dismissed, None)
+            .unwrap();
+        let task = s.convert_inbox_to_task(&lin_id, None).unwrap();
+
+        // Same activity keeps the dismissed chat dismissed.
+        assert_eq!(
+            s.upsert_plugin_inbox_items(std::slice::from_ref(&chat))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.get_inbox_item(&chat_id).unwrap().unwrap().status,
+            InboxStatus::Dismissed
+        );
+
+        // New message activity resurfaces the dismissed chat, while the converted item stays converted.
+        chat.activity = Some("200".into());
+        chat.summary = "New reply".into();
+        converted.activity = Some("notif-2".into());
+        assert_eq!(s.upsert_plugin_inbox_items(&[chat, converted]).unwrap(), 1);
+        let refreshed_chat = s.get_inbox_item(&chat_id).unwrap().unwrap();
+        assert_eq!(refreshed_chat.status, InboxStatus::Inbox);
+        assert_eq!(refreshed_chat.summary, "New reply");
+
+        let refreshed_lin = s.get_inbox_item(&lin_id).unwrap().unwrap();
+        assert_eq!(refreshed_lin.status, InboxStatus::Converted);
+        assert_eq!(
+            refreshed_lin.linked_task_id.as_deref(),
+            Some(task.id.as_str())
+        );
+
+        // Legacy dismissed row with NULL activity records the baseline on first pull without
+        // falsely resurrecting, then resurfaces on a subsequent activity change.
+        let legacy = pulled("teams", "chat:19:legacy", "Legacy chat");
+        assert_eq!(
+            s.upsert_plugin_inbox_items(std::slice::from_ref(&legacy))
+                .unwrap(),
+            1
+        );
+        let legacy_id = s
+            .list_inbox(Some("teams"), false)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.source_ref == "chat:19:legacy")
+            .unwrap()
+            .id;
+        s.set_inbox_status(&legacy_id, InboxStatus::Dismissed, None)
+            .unwrap();
+        let mut legacy_v2 = legacy;
+        legacy_v2.activity = Some("msg-a".into());
+        assert_eq!(
+            s.upsert_plugin_inbox_items(std::slice::from_ref(&legacy_v2))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.get_inbox_item(&legacy_id).unwrap().unwrap().status,
+            InboxStatus::Dismissed
+        );
+        legacy_v2.activity = Some("msg-b".into());
+        assert_eq!(s.upsert_plugin_inbox_items(&[legacy_v2]).unwrap(), 1);
+        assert_eq!(
+            s.get_inbox_item(&legacy_id).unwrap().unwrap().status,
+            InboxStatus::Inbox
+        );
     }
 
     #[test]

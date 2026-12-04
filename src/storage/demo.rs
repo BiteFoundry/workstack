@@ -547,6 +547,7 @@ fn inbox(
         source_url: source_url.map(str::to_string),
         title: title.into(),
         summary: summary.into(),
+        activity: None,
     }
 }
 
