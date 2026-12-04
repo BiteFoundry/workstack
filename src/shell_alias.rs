@@ -21,6 +21,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bitefoundry_runtime::write_atomic_config;
 use clap::{Subcommand, ValueEnum};
+use serde_json::{json, Value};
 
 /// Default alias name.
 pub const DEFAULT_ALIAS: &str = "ws";
@@ -181,36 +182,45 @@ pub enum AliasCommand {
     },
 }
 
-pub fn run_alias_command(cmd: AliasCommand) -> Result<()> {
-    match cmd {
+/// Runs an `alias` subcommand, printing JSON with `json` and human-readable text otherwise.
+pub fn run_alias_command(cmd: AliasCommand, json: bool) -> Result<()> {
+    let (value, text) = match cmd {
         AliasCommand::Install {
             shell,
             profile,
             name,
             force,
             dry_run,
-        } => install(shell, profile, &name, force, dry_run),
+        } => install(shell, profile, &name, force, dry_run)?,
         AliasCommand::Uninstall {
             shell,
             profile,
             dry_run,
-        } => uninstall(shell, profile, dry_run),
+        } => uninstall(shell, profile, dry_run)?,
         AliasCommand::Status {
             shell,
             profile,
             name,
-        } => status(shell, profile, &name),
+        } => status(shell, profile, &name)?,
         AliasCommand::Snippet { shell, name, force } => {
             validate_alias_name(&name)?;
             ensure_no_conflict(&name, force)?;
-            print!(
-                "{}",
-                managed_block(shell.unwrap_or_else(ShellKind::detect), &name)
-            );
-            Ok(())
+            let shell = shell.unwrap_or_else(ShellKind::detect);
+            let block = managed_block(shell, &name);
+            let value = json!({ "shell": shell.name(), "alias": name, "snippet": block });
+            (value, block)
         }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        print!("{text}");
     }
+    Ok(())
 }
+
+/// `(json, text)` result of one alias action.
+type AliasOutcome = (Value, String);
 
 fn install(
     shell: Option<ShellKind>,
@@ -218,92 +228,130 @@ fn install(
     name: &str,
     force: bool,
     dry_run: bool,
-) -> Result<()> {
+) -> Result<AliasOutcome> {
     validate_alias_name(name)?;
     let shell = shell.unwrap_or_else(ShellKind::detect);
     let profile = resolve_profile(shell, profile)?;
     let current = read_profile(&profile)?;
     let updated = upsert_managed_block(&current, &alias_snippet(shell, name));
+    let report = |changed: bool| {
+        json!({
+            "action": "install",
+            "shell": shell.name(),
+            "profile": profile.display().to_string(),
+            "alias": name,
+            "target": TARGET_BIN,
+            "changed": changed,
+            "dry_run": dry_run,
+        })
+    };
     if updated == current {
-        println!(
-            "Alias `{name}` is already up to date in {}",
+        let text = format!(
+            "Alias `{name}` is already up to date in {}\n",
             profile.display()
         );
-        return Ok(());
+        return Ok((report(false), text));
     }
     ensure_no_conflict(name, force)?;
     if dry_run {
-        println!(
-            "Would update {} ({}) with:\n\n{}",
+        let text = format!(
+            "Would update {} ({}) with:\n\n{}\n",
             profile.display(),
             shell.name(),
             managed_block(shell, name)
         );
-        return Ok(());
+        return Ok((report(true), text));
     }
     write_atomic_config(&profile, updated.as_bytes())
         .with_context(|| format!("failed to write {}", profile.display()))?;
-    println!(
-        "Installed alias `{name}` -> {TARGET_BIN} in {}",
-        profile.display()
+    let text = format!(
+        "Installed alias `{name}` -> {TARGET_BIN} in {}\n{}\n",
+        profile.display(),
+        shell.reload_hint(&profile)
     );
-    println!("{}", shell.reload_hint(&profile));
-    Ok(())
+    Ok((report(true), text))
 }
 
-fn uninstall(shell: Option<ShellKind>, profile: Option<PathBuf>, dry_run: bool) -> Result<()> {
+fn uninstall(
+    shell: Option<ShellKind>,
+    profile: Option<PathBuf>,
+    dry_run: bool,
+) -> Result<AliasOutcome> {
     let shell = shell.unwrap_or_else(ShellKind::detect);
     let profile = resolve_profile(shell, profile)?;
     let current = read_profile(&profile)?;
+    let report = |removed: bool| {
+        json!({
+            "action": "uninstall",
+            "shell": shell.name(),
+            "profile": profile.display().to_string(),
+            "removed": removed,
+            "dry_run": dry_run,
+        })
+    };
     let Some(updated) = remove_managed_block(&current) else {
-        println!("No WorkStack alias block found in {}", profile.display());
-        return Ok(());
+        let text = format!("No WorkStack alias block found in {}\n", profile.display());
+        return Ok((report(false), text));
     };
     if dry_run {
-        println!(
-            "Would remove the WorkStack alias block from {}",
+        let text = format!(
+            "Would remove the WorkStack alias block from {}\n",
             profile.display()
         );
-        return Ok(());
+        return Ok((report(true), text));
     }
     write_atomic_config(&profile, updated.as_bytes())
         .with_context(|| format!("failed to write {}", profile.display()))?;
-    println!(
-        "Removed the WorkStack alias block from {}",
+    let text = format!(
+        "Removed the WorkStack alias block from {}\n\
+         Open a new terminal to drop the alias from your current session.\n",
         profile.display()
     );
-    println!("Open a new terminal to drop the alias from your current session.");
-    Ok(())
+    Ok((report(true), text))
 }
 
-fn status(shell: Option<ShellKind>, profile: Option<PathBuf>, name: &str) -> Result<()> {
+fn status(shell: Option<ShellKind>, profile: Option<PathBuf>, name: &str) -> Result<AliasOutcome> {
     validate_alias_name(name)?;
     let shell = shell.unwrap_or_else(ShellKind::detect);
     let profile = resolve_profile(shell, profile)?;
     let current = read_profile(&profile)?;
-    let state = if find_block(&current).is_none() {
+    let installed = find_block(&current).is_some();
+    let state = if !installed {
         "not installed"
     } else if upsert_managed_block(&current, &alias_snippet(shell, name)) == current {
         "installed (up to date)"
     } else {
         "installed (differs; run `alias install` to update)"
     };
+    let binary = find_on_path(TARGET_BIN);
+    let shadowed_by = find_on_path(name);
 
-    println!("shell:    {}", shell.name());
-    println!("profile:  {}", profile.display());
-    println!("alias:    {name} -> {TARGET_BIN}");
-    println!("status:   {state}");
-    match find_on_path(TARGET_BIN) {
-        Some(path) => println!("binary:   {}", path.display()),
-        None => println!("binary:   {TARGET_BIN} not found on PATH"),
+    let mut text = format!(
+        "shell:    {}\nprofile:  {}\nalias:    {name} -> {TARGET_BIN}\nstatus:   {state}\n",
+        shell.name(),
+        profile.display()
+    );
+    match &binary {
+        Some(path) => text.push_str(&format!("binary:   {}\n", path.display())),
+        None => text.push_str(&format!("binary:   {TARGET_BIN} not found on PATH\n")),
     }
-    if let Some(path) = find_on_path(name) {
-        println!(
-            "note:     `{name}` also resolves to {} on PATH",
+    if let Some(path) = &shadowed_by {
+        text.push_str(&format!(
+            "note:     `{name}` also resolves to {} on PATH\n",
             path.display()
-        );
+        ));
     }
-    Ok(())
+    let value = json!({
+        "shell": shell.name(),
+        "profile": profile.display().to_string(),
+        "alias": name,
+        "target": TARGET_BIN,
+        "installed": installed,
+        "status": state,
+        "binary": binary.map(|p| p.display().to_string()),
+        "shadowed_by": shadowed_by.map(|p| p.display().to_string()),
+    });
+    Ok((value, text))
 }
 
 /// Shell-specific alias definition (without block markers).
@@ -663,37 +711,55 @@ mod tests {
             dry_run: false,
         };
 
-        run_alias_command(install_cmd()).unwrap();
+        run_alias_command(install_cmd(), false).unwrap();
         let installed = fs::read_to_string(&profile).unwrap();
         assert!(installed.contains("alias ws='bitefoundry-workstack'"));
 
-        run_alias_command(install_cmd()).unwrap();
+        run_alias_command(install_cmd(), true).unwrap();
         assert_eq!(fs::read_to_string(&profile).unwrap(), installed);
 
-        run_alias_command(AliasCommand::Uninstall {
-            shell: Some(ShellKind::Bash),
-            profile: Some(profile.clone()),
-            dry_run: true,
-        })
+        let (again, _) = install(
+            Some(ShellKind::Bash),
+            Some(profile.clone()),
+            DEFAULT_ALIAS,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(again["changed"], false);
+        let (state, _) =
+            status(Some(ShellKind::Bash), Some(profile.clone()), DEFAULT_ALIAS).unwrap();
+        assert_eq!(state["installed"], true);
+        assert_eq!(state["status"], "installed (up to date)");
+
+        run_alias_command(
+            AliasCommand::Uninstall {
+                shell: Some(ShellKind::Bash),
+                profile: Some(profile.clone()),
+                dry_run: true,
+            },
+            false,
+        )
         .unwrap();
         assert_eq!(fs::read_to_string(&profile).unwrap(), installed);
 
-        run_alias_command(AliasCommand::Uninstall {
-            shell: Some(ShellKind::Bash),
-            profile: Some(profile.clone()),
-            dry_run: false,
-        })
-        .unwrap();
+        let (removed, _) = uninstall(Some(ShellKind::Bash), Some(profile.clone()), false).unwrap();
+        assert_eq!(removed["removed"], true);
         assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+        let (nothing, _) = uninstall(Some(ShellKind::Bash), Some(profile.clone()), false).unwrap();
+        assert_eq!(nothing["removed"], false);
 
         let fresh = dir.path().join("nested").join("config.fish");
-        run_alias_command(AliasCommand::Install {
-            shell: Some(ShellKind::Fish),
-            profile: Some(fresh.clone()),
-            name: "wk".to_string(),
-            force: true,
-            dry_run: true,
-        })
+        run_alias_command(
+            AliasCommand::Install {
+                shell: Some(ShellKind::Fish),
+                profile: Some(fresh.clone()),
+                name: "wk".to_string(),
+                force: true,
+                dry_run: true,
+            },
+            false,
+        )
         .unwrap();
         assert!(!fresh.exists());
     }

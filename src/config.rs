@@ -20,7 +20,6 @@ pub struct AppConfig {
     pub active_workspace: String,
     pub theme: Option<String>,
     pub disabled_plugins: Vec<String>,
-    pub enabled_plugins: Vec<String>,
     pub inbox_refresh_secs: u64,
 }
 
@@ -30,7 +29,6 @@ impl Default for AppConfig {
             active_workspace: DEFAULT_WORKSPACE.to_string(),
             theme: None,
             disabled_plugins: Vec::new(),
-            enabled_plugins: Vec::new(),
             inbox_refresh_secs: DEFAULT_INBOX_REFRESH_SECS,
         }
     }
@@ -81,23 +79,12 @@ impl AppConfig {
         if enabled {
             self.disabled_plugins
                 .retain(|p| !p.eq_ignore_ascii_case(&key));
-            if !self
-                .enabled_plugins
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(&key))
-            {
-                self.enabled_plugins.push(key);
-            }
-        } else {
-            self.enabled_plugins
-                .retain(|p| !p.eq_ignore_ascii_case(&key));
-            if !self
-                .disabled_plugins
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(&key))
-            {
-                self.disabled_plugins.push(key);
-            }
+        } else if !self
+            .disabled_plugins
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&key))
+        {
+            self.disabled_plugins.push(key);
         }
     }
 }
@@ -221,5 +208,21 @@ mod tests {
         let mut loaded = loaded;
         loaded.set_plugin_enabled("outlook", true);
         assert!(!loaded.is_plugin_disabled("outlook"));
+    }
+
+    #[test]
+    fn config_written_by_older_versions_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "active_workspace = \"work\"\ndisabled_plugins = [\"teams\"]\n\
+             enabled_plugins = [\"outlook\"]\n",
+        )
+        .unwrap();
+        let cfg = AppConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.active_workspace, "work");
+        assert!(cfg.is_plugin_disabled("teams"));
+        assert!(!cfg.is_plugin_disabled("outlook"));
     }
 }

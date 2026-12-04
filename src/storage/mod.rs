@@ -167,10 +167,43 @@ CREATE TABLE IF NOT EXISTS inbox_items (
 CREATE INDEX IF NOT EXISTS idx_inbox_items_status ON inbox_items(status, plugin_id);
 ";
 
-const MIGRATIONS: &[(i64, MigrationFn)] = &[(1, migrate_v1)];
+const MIGRATIONS: &[(i64, MigrationFn)] = &[(1, migrate_v1), (2, migrate_v2)];
 
 fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(SCHEMA_V1)?;
+    Ok(())
+}
+
+/// Schema v2: `id_counters` (the highest id ever issued per prefix, so deleted ids are never
+/// handed out again), the nullable `inbox_items.activity` column, and a one-time sweep of
+/// untriaged Teams rows still keyed by the legacy web URL (refs are now `chat:` / `chan:`).
+fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS id_counters (
+             prefix TEXT PRIMARY KEY,
+             last_num INTEGER NOT NULL
+         );
+         ALTER TABLE inbox_items ADD COLUMN activity TEXT;",
+    )?;
+    for (table, prefix) in [
+        ("tasks", TASK_PREFIX),
+        ("objectives", OBJECTIVE_PREFIX),
+        ("key_results", KEY_RESULT_PREFIX),
+        ("inbox_items", INBOX_PREFIX),
+    ] {
+        record_issued_id(tx, prefix, max_id_number(tx, table, prefix)?)?;
+    }
+    let legacy_teams: Vec<String> = query_vec(
+        tx,
+        "SELECT id FROM inbox_items WHERE plugin_id = 'teams' AND status = 'inbox' \
+         AND source_ref NOT LIKE 'chat:%' AND source_ref NOT LIKE 'chan:%'",
+        params![],
+        |r| r.get(0),
+    )?;
+    for id in legacy_teams {
+        tx.execute("DELETE FROM inbox_items WHERE id = ?1", params![id])?;
+        fts_delete(tx, SEARCH_KIND_INBOX, &id)?;
+    }
     Ok(())
 }
 
@@ -388,17 +421,35 @@ impl WorkStore {
                     "UPDATE tasks SET parent_id = NULL WHERE parent_id = ?1",
                     params![id],
                 )?;
+                // Converted/linked items return to the inbox instead of vanishing with the task.
                 tx.execute(
-                    "UPDATE inbox_items SET linked_task_id = NULL WHERE linked_task_id = ?1",
+                    "UPDATE inbox_items SET linked_task_id = NULL, status = 'inbox', \
+                     updated_at = ?2 WHERE linked_task_id = ?1",
+                    params![id, now_timestamp()],
+                )?;
+                // Worklogs stay in the day's history but lose the link (and the id in their
+                // search text), so no later task can inherit them.
+                let worklog_ids: Vec<i64> = query_vec(
+                    tx,
+                    "SELECT id FROM worklogs WHERE task_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE worklogs SET task_id = NULL WHERE task_id = ?1",
                     params![id],
                 )?;
+                for log_id in worklog_ids {
+                    index_worklog(tx, log_id)?;
+                }
                 fts_delete(tx, SEARCH_KIND_TASK, &id)?;
             }
             Ok(deleted)
         })
     }
 
-    /// Replaces the task's objective alignment. Unknown objective ids are ignored.
+    /// Replaces the task's objective alignment. An unknown objective id fails the call and
+    /// leaves the existing links untouched.
     pub fn set_task_objectives(&self, task_id: &str, objective_ids: &[String]) -> Result<()> {
         let task_id = norm_id(task_id);
         self.write(|tx| {
@@ -958,8 +1009,9 @@ impl WorkStore {
 
     /// Upserts pulled plugin items keyed by `(plugin_id, source_ref)`.
     ///
-    /// New items land in `inbox`; existing items get fresh `title` / `summary` / `source_url` /
-    /// `fetched_at` while their triage `status` and `linked_task_id` are preserved.
+    /// New items land in `inbox`; existing items get fresh `title` / `summary` / `source_url`
+    /// (bumping `updated_at` only when one changed) while their `fetched_at` (inbox order),
+    /// triage `status` and `linked_task_id` are preserved.
     /// Returns the number of newly inserted items.
     pub fn upsert_plugin_inbox_items(&self, items: &[PulledInboxItem]) -> Result<usize> {
         if items.is_empty() {
@@ -967,7 +1019,7 @@ impl WorkStore {
         }
         self.write(|tx| {
             let now = now_timestamp();
-            let mut next_number = max_id_number(tx, "inbox_items", INBOX_PREFIX)? + 1;
+            let mut next_number = next_id_number(tx, "inbox_items", INBOX_PREFIX)?;
             let mut inserted = 0usize;
             for item in items {
                 let plugin_id = item.plugin_id.trim().to_ascii_lowercase();
@@ -992,7 +1044,6 @@ impl WorkStore {
                     Some(id) => {
                         tx.execute(
                             "UPDATE inbox_items SET title = ?2, summary = ?3, source_url = ?4, \
-                             fetched_at = ?5, \
                              updated_at = CASE WHEN title IS ?2 AND summary IS ?3 \
                                 AND source_url IS ?4 THEN updated_at ELSE ?5 END \
                              WHERE id = ?1",
@@ -1002,6 +1053,7 @@ impl WorkStore {
                     }
                     None => {
                         let id = format_id(INBOX_PREFIX, next_number, INBOX_ID_WIDTH);
+                        record_issued_id(tx, INBOX_PREFIX, next_number)?;
                         next_number += 1;
                         tx.execute(
                             "INSERT INTO inbox_items (id, plugin_id, source_ref, source_url, \
@@ -1217,12 +1269,30 @@ fn ensure_task_exists(conn: &Connection, id: &str) -> Result<()> {
     }
 }
 
+/// Issues the next id for `prefix`. Ids are never reused: the number is above both the live
+/// maximum and the highest number ever issued (`id_counters`), which this call advances.
 fn next_id(conn: &Connection, table: &str, prefix: &str, width: usize) -> Result<String> {
-    Ok(format_id(
-        prefix,
-        max_id_number(conn, table, prefix)? + 1,
-        width,
-    ))
+    let number = next_id_number(conn, table, prefix)?;
+    record_issued_id(conn, prefix, number)?;
+    Ok(format_id(prefix, number, width))
+}
+
+fn next_id_number(conn: &Connection, table: &str, prefix: &str) -> Result<i64> {
+    let issued: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(last_num), 0) FROM id_counters WHERE prefix = ?1",
+        params![prefix],
+        |r| r.get(0),
+    )?;
+    Ok(max_id_number(conn, table, prefix)?.max(issued) + 1)
+}
+
+fn record_issued_id(conn: &Connection, prefix: &str, number: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO id_counters (prefix, last_num) VALUES (?1, ?2) \
+         ON CONFLICT(prefix) DO UPDATE SET last_num = MAX(last_num, excluded.last_num)",
+        params![prefix, number],
+    )?;
+    Ok(())
 }
 
 /// Highest numeric suffix among ids with `prefix` (0 when none).
@@ -1434,9 +1504,11 @@ fn link_task_objectives(conn: &Connection, task_id: &str, objective_ids: &[Strin
         if objective_id.is_empty() {
             continue;
         }
+        if !row_exists(conn, "objectives", &objective_id)? {
+            bail!("objective {objective_id} not found");
+        }
         conn.execute(
-            "INSERT OR IGNORE INTO task_objectives (task_id, objective_id) \
-             SELECT ?1, id FROM objectives WHERE id = ?2",
+            "INSERT OR IGNORE INTO task_objectives (task_id, objective_id) VALUES (?1, ?2)",
             params![task_id, objective_id],
         )?;
     }
@@ -2017,10 +2089,11 @@ mod tests {
             })
             .is_err());
 
+        // Deleted ids are never handed out again.
         let c = quick_task(&s, "Third");
-        assert_eq!(c.id, "T-0002");
+        assert_eq!(c.id, "T-0003");
         let d = quick_task(&s, "Fourth");
-        assert_eq!(d.id, "T-0003");
+        assert_eq!(d.id, "T-0004");
     }
 
     #[test]
@@ -2030,7 +2103,7 @@ mod tests {
         let a = s
             .create_task(NewTask {
                 title: "Pull engine".into(),
-                objective_ids: vec![objective.id.to_lowercase(), "O-999".into()],
+                objective_ids: vec![objective.id.to_lowercase()],
                 ..Default::default()
             })
             .unwrap();
@@ -2065,6 +2138,29 @@ mod tests {
             Some(&vec![a.id.clone()])
         );
         assert_eq!(s.all_subtask_counts().unwrap().get(&a.id), Some(&(1, 2)));
+
+        // Unknown objective ids fail the whole write and leave the existing links intact.
+        let typo = vec![objective.id.clone(), "O-999".to_string()];
+        let err = s.set_task_objectives(&a.id, &typo).unwrap_err();
+        assert!(format!("{err:#}").contains("objective O-999 not found"));
+        let patch = TaskPatch {
+            objective_ids: Some(vec!["o-999".into()]),
+            ..Default::default()
+        };
+        assert!(s.update_task(&a.id, patch).is_err());
+        assert_eq!(
+            s.get_task_detail(&a.id).unwrap().unwrap().objective_ids,
+            vec!["O-001"]
+        );
+        let tasks_before = s.list_tasks(None).unwrap().len();
+        assert!(s
+            .create_task(NewTask {
+                title: "Typo goal".into(),
+                objective_ids: vec!["O-999".into()],
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(s.list_tasks(None).unwrap().len(), tasks_before);
 
         s.set_task_objectives(&a.id, &[]).unwrap();
         assert!(!s.all_task_objective_map().unwrap().contains_key(&a.id));
@@ -2400,6 +2496,171 @@ mod tests {
             )
             .unwrap();
         assert!(with_link.source_url.is_some());
+    }
+
+    #[test]
+    fn delete_task_detaches_worklogs_restores_inbox_and_never_reuses_ids() {
+        let s = store();
+        quick_task(&s, "Keep");
+        let secret = quick_task(&s, "Secret project");
+        let meta = CheckpointMeta {
+            blockers: vec!["legal hold on ACME deal".into()],
+            ..Default::default()
+        };
+        s.add_checkpoint("2026-12-03", &secret.id, "confidential", meta)
+            .unwrap();
+        let captured = s.add_manual_inbox("Call the bank", "", None).unwrap();
+        let converted = s.convert_inbox_to_task(&captured.id, None).unwrap();
+        assert!(s.list_inbox(None, false).unwrap().is_empty());
+
+        assert!(s.delete_task(&secret.id).unwrap());
+        assert!(s.delete_task(&converted.id).unwrap());
+
+        // The day's history survives, unlinked, and no longer matches the deleted id.
+        let day = s.list_worklogs_for_day("2026-12-03").unwrap();
+        assert_eq!(day.len(), 1);
+        assert!(day[0].task_id.is_none());
+        assert!(s
+            .search(&secret.id, 10)
+            .unwrap()
+            .iter()
+            .all(|hit| hit.kind != SEARCH_KIND_WORKLOG));
+        assert!(!s.search("legal hold", 10).unwrap().is_empty());
+
+        // The converted inbox item is back in the inbox.
+        let restored = s.get_inbox_item(&captured.id).unwrap().unwrap();
+        assert_eq!(restored.status, InboxStatus::Inbox);
+        assert!(restored.linked_task_id.is_none());
+        assert_eq!(s.list_inbox(None, false).unwrap().len(), 1);
+
+        // A new task gets a fresh id and inherits nothing.
+        let fresh = quick_task(&s, "Brand new task");
+        assert_eq!(fresh.id, "T-0004");
+        assert!(s
+            .get_task_detail(&fresh.id)
+            .unwrap()
+            .unwrap()
+            .worklogs
+            .is_empty());
+
+        let o1 = s.create_objective("2026-Q4", "First").unwrap();
+        let o2 = s.create_objective("2026-Q4", "Second").unwrap();
+        assert!(s.delete_objective(&o2.id).unwrap());
+        assert_eq!(s.create_objective("2026-Q4", "Third").unwrap().id, "O-003");
+        let kr = s.add_key_result(&o1.id, "Ship", "1").unwrap();
+        assert!(s.delete_key_result(&kr.id).unwrap());
+        assert_eq!(s.add_key_result(&o1.id, "Ship", "1").unwrap().id, "KR-02");
+    }
+
+    #[test]
+    fn repeated_pulls_keep_fetched_at_and_inbox_order() {
+        let s = store();
+        s.upsert_plugin_inbox_items(&[pulled("outlook", "m1", "Hello")])
+            .unwrap();
+        s.write(|tx| {
+            tx.execute(
+                "UPDATE inbox_items SET fetched_at = '2026-01-01T09:00:00+09:00', \
+                 updated_at = '2026-01-01T09:00:00+09:00'",
+                params![],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let manual = s.add_manual_inbox("Manual capture", "", None).unwrap();
+
+        let again = [
+            pulled("outlook", "m1", "Hello (edited)"),
+            pulled("outlook", "m2", "New"),
+        ];
+        assert_eq!(s.upsert_plugin_inbox_items(&again).unwrap(), 1);
+        let m1 = s
+            .list_inbox(None, true)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.source_ref == "m1")
+            .unwrap();
+        assert_eq!(m1.title, "Hello (edited)");
+        assert_eq!(m1.fetched_at, "2026-01-01T09:00:00+09:00");
+        assert_ne!(m1.updated_at, "2026-01-01T09:00:00+09:00");
+
+        // The re-pulled item does not jump above the manual capture.
+        let order: Vec<String> = s
+            .list_inbox(None, false)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let pos = |id: &str| order.iter().position(|x| x == id).unwrap();
+        assert!(pos(&manual.id) < pos(&m1.id));
+    }
+
+    #[test]
+    fn migration_v2_seeds_id_counters_and_sweeps_legacy_teams_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            // A v1 database as written by v0.1.x.
+            let pool = SqlitePool::open(&path).unwrap();
+            let mut conn = pool.write_conn();
+            run_migrations(&mut conn, &[(1, migrate_v1)]).unwrap();
+            ensure_fts5_table(&conn, SEARCH_TABLE, SEARCH_COLUMNS, None, None).unwrap();
+            let now = now_timestamp();
+            conn.execute(
+                "INSERT INTO tasks (id, title, created_at, updated_at) \
+                 VALUES ('T-0005', 'Newest', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            for (id, source_ref, status) in [
+                ("C-0001", "https://teams.microsoft.com/l/message/1", "inbox"),
+                (
+                    "C-0002",
+                    "https://teams.microsoft.com/l/message/2",
+                    "dismissed",
+                ),
+                ("C-0003", "chat:19:abc", "inbox"),
+            ] {
+                conn.execute(
+                    "INSERT INTO inbox_items (id, plugin_id, source_ref, title, status, \
+                     fetched_at, updated_at) VALUES (?1, 'teams', ?2, ?1, ?3, ?4, ?4)",
+                    params![id, source_ref, status, now],
+                )
+                .unwrap();
+                index_inbox(&conn, id).unwrap();
+            }
+        }
+
+        let s = WorkStore::open(&path).unwrap();
+        let ids: Vec<String> = s
+            .list_inbox(None, true)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(!ids.contains(&"C-0001".to_string()));
+        assert!(s
+            .search("C-0001", 10)
+            .unwrap()
+            .iter()
+            .all(|hit| hit.id != "C-0001"));
+        let has_activity: bool = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('inbox_items') \
+                     WHERE name = 'activity')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(has_activity);
+
+        // Counters are seeded from the pre-migration maximum.
+        assert!(s.delete_task("T-0005").unwrap());
+        assert_eq!(quick_task(&s, "After upgrade").id, "T-0006");
+        let item = s.add_manual_inbox("Manual", "", None).unwrap();
+        assert_eq!(item.id, "C-0004");
     }
 
     #[test]

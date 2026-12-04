@@ -11,10 +11,13 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
+use bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS;
 use bitefoundry_runtime::{
     sanitize_terminal_inline, sanitize_terminal_text,
     updater::{check_or_apply_update, UpdaterConfig},
+    write_atomic_no_follow,
 };
+use bitefoundry_serve::ServeOptions;
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -46,6 +49,20 @@ const DEFAULT_UPDATE_REPO: &str = "BiteFoundry/workstack";
 const UPDATE_TOKEN_ENV_VARS: [&str; 3] = ["WORKSTACK_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
 const OBSIDIAN_BIN: &str = "bitefoundry-obsidian";
 const OBSIDIAN_TIMEOUT_SECS: u64 = 30;
+const SERVE_TOKEN_ENV: &str = "WORKSTACK_TOKEN";
+
+/// Failure whose details the command already printed (e.g. a JSON pull report or a doctor
+/// report): `main` exits non-zero without printing a second error.
+#[derive(Debug)]
+pub struct AlreadyReported;
+
+impl std::fmt::Display for AlreadyReported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the command failed; see the output above")
+    }
+}
+
+impl std::error::Error for AlreadyReported {}
 
 const AFTER_HELP: &str = "\
 Examples:
@@ -210,12 +227,25 @@ pub enum Command {
         /// Port
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
+        /// Fixed Bearer token clients must send (default: $WORKSTACK_TOKEN, else a per-session
+        /// token printed at startup). Required for non-loopback binds.
+        #[arg(long, value_name = "SECRET")]
+        token: Option<String>,
+        /// Browser origin allowed to call the API, e.g. http://localhost:5173 (repeatable)
+        #[arg(long = "allow-origin", value_name = "ORIGIN")]
+        allow_origin: Vec<String>,
+        /// Serve loopback without any token (loopback binds only)
+        #[arg(long)]
+        allow_keyless: bool,
     },
     /// Run the stdio MCP server
     Mcp {
         /// Expose read-only tools only
         #[arg(long)]
         read_only: bool,
+        /// Maximum characters of tool output before it is truncated
+        #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_OUTPUT_CHARS)]
+        max_output_chars: usize,
     },
     /// Show config/data paths, workspace database status, and plugin health
     Doctor,
@@ -592,19 +622,35 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::Context { id, md } => cmd_context(&Session::open(globals)?, &id, md),
         Command::Search { query, limit } => cmd_search(&Session::open(globals)?, &query, limit),
-        Command::Serve { host, port } => {
+        Command::Serve {
+            host,
+            port,
+            token,
+            allow_origin,
+            allow_keyless,
+        } => {
             let session = Session::open(globals)?;
-            serve_http(session.store, session.config, &host, port).await
+            let opts = ServeOptions {
+                bind: host,
+                token: token.or_else(|| std::env::var(SERVE_TOKEN_ENV).ok()),
+                allow_keyless,
+                allowed_origins: allow_origin,
+                ..ServeOptions::loopback(port)
+            };
+            serve_http(session.store, session.config, &opts).await
         }
-        Command::Mcp { read_only } => {
+        Command::Mcp {
+            read_only,
+            max_output_chars,
+        } => {
             let session = Session::open(globals)?;
-            run_mcp(session.store, session.config, read_only).await
+            run_mcp(session.store, session.config, read_only, max_output_chars).await
         }
         Command::Doctor => cmd_doctor(&globals),
         Command::Update { check, force, repo } => {
             cmd_update(globals.json, check, force, &repo).await
         }
-        Command::Alias { cmd } => run_alias_command(cmd),
+        Command::Alias { cmd } => run_alias_command(cmd, globals.json),
     }
 }
 
@@ -630,8 +676,23 @@ fn open_store(workspace: &str, demo: bool, today: NaiveDate) -> Result<WorkStore
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create data directory: {}", parent.display()))?;
     }
-    WorkStore::open(&path)
-        .with_context(|| format!("failed to open workspace database: {}", path.display()))
+    let created = !path.exists();
+    let store = WorkStore::open(&path)?;
+    if created {
+        // Make a mistyped `-w` visible; the first workspace ever created needs no notice.
+        let existing: Vec<String> = config::list_workspaces()
+            .into_iter()
+            .filter(|name| name != workspace && config::workspace_db_path(name).exists())
+            .collect();
+        if !existing.is_empty() {
+            eprintln!(
+                "Created new workspace '{}' (existing: {})",
+                clean(workspace),
+                clean(&existing.join(", "))
+            );
+        }
+    }
+    Ok(store)
 }
 
 fn resolve_workspace(flag: Option<&str>, cfg: &AppConfig) -> String {
@@ -1007,13 +1068,19 @@ async fn cmd_inbox_pull(s: &Session, plugin: Option<&str>) -> Result<()> {
         now.saturating_sub(before.get(id).copied().unwrap_or(0))
     };
     let new_items: usize = after.keys().map(|id| new_for(id)).sum();
+    // Fail when nothing was pulled and at least one failure was real (not sign-in/timeout/
+    // disabled). For `inbox pull <plugin>` that is simply "the plugin failed".
+    let failed = !reports.is_empty()
+        && reports.iter().all(|report| !report.is_ok())
+        && reports.iter().any(|report| !report.muted);
     let reports = reports
         .iter()
         .map(serde_json::to_value)
         .collect::<serde_json::Result<Vec<Value>>>()?;
 
     if s.json {
-        return print_json(&json!({ "new_items": new_items, "reports": reports }));
+        print_json(&json!({ "new_items": new_items, "reports": reports }))?;
+        return reported_outcome(failed);
     }
     if reports.is_empty() {
         println!("No enabled plugins are installed yet. See `{BIN_NAME} plugins list`.");
@@ -1034,7 +1101,16 @@ async fn cmd_inbox_pull(s: &Session, plugin: Option<&str>) -> Result<()> {
         "Pulled {new_items} new inbox item(s) from {} app(s).",
         reports.len()
     );
-    Ok(())
+    reported_outcome(failed)
+}
+
+/// `Ok`, or [`AlreadyReported`] when the printed result shows a failure.
+fn reported_outcome(failed: bool) -> Result<()> {
+    if failed {
+        Err(AlreadyReported.into())
+    } else {
+        Ok(())
+    }
 }
 
 async fn cmd_plugins(s: &Session, cmd: PluginsCommand) -> Result<()> {
@@ -1332,13 +1408,19 @@ async fn cmd_report(
         saved_to = Some(path.to_path_buf());
     }
 
+    // Demo data never leaves the process: no Obsidian append, no fallback file in data_dir.
+    if to_obsidian && s.demo {
+        eprintln!("--demo: skipped the Obsidian handoff; the report is printed instead.");
+    }
+    let to_obsidian = to_obsidian && !s.demo;
     let mut obsidian_error: Option<String> = None;
     if to_obsidian {
         if let Err(err) = append_to_obsidian_daily(&markdown).await {
             obsidian_error = Some(format!("{err:#}"));
             if saved_to.is_none() {
                 let fallback = default_report_path(kind, day);
-                write_report_file(&fallback, &markdown)?;
+                write_atomic_no_follow(&fallback, markdown.as_bytes())
+                    .with_context(|| format!("failed to write report: {}", fallback.display()))?;
                 saved_to = Some(fallback);
             }
         }
@@ -1478,6 +1560,9 @@ struct DbReport {
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     counts: Option<DbCounts>,
+    /// Recovery hint, set when the database cannot be opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
 }
 
 impl DbReport {
@@ -1512,6 +1597,7 @@ fn database_report(workspace: &str, demo: bool) -> DbReport {
             path,
             status: "not created yet (created on first use)".to_string(),
             counts: None,
+            hint: None,
         };
     }
     let counts = open_store(workspace, demo, local_today()).and_then(|store| db_counts(&store));
@@ -1520,8 +1606,12 @@ fn database_report(workspace: &str, demo: bool) -> DbReport {
             path,
             status: "ok".to_string(),
             counts: Some(counts),
+            hint: None,
         },
         Err(err) => DbReport {
+            hint: Some(format!(
+                "move or back up {path}, or run with -w <name> to use another workspace"
+            )),
             path,
             status: format!("error: {err:#}"),
             counts: None,
@@ -1550,9 +1640,10 @@ fn cmd_doctor(globals: &Globals) -> Result<()> {
         .filter(|row| row.installed && row.enabled)
         .count();
 
+    let db_failed = database.hint.is_some();
     if globals.json {
         let database = serde_json::to_value(&database)?;
-        return print_json(&json!({
+        print_json(&json!({
             "version": VERSION,
             "config_dir": config_dir.display().to_string(),
             "config_file": config_path.display().to_string(),
@@ -1568,7 +1659,8 @@ fn cmd_doctor(globals: &Globals) -> Result<()> {
                 "enabled": enabled,
                 "dir": plugins_dir.display().to_string(),
             },
-        }));
+        }))?;
+        return reported_outcome(db_failed);
     }
 
     let demo_note = if globals.demo { " (demo)" } else { "" };
@@ -1592,7 +1684,10 @@ fn cmd_doctor(globals: &Globals) -> Result<()> {
         rows.len()
     );
     println!("  Plugins dir:  {}", clean_path(&plugins_dir));
-    Ok(())
+    if let Some(hint) = &database.hint {
+        println!("  Hint:         {}", clean(hint));
+    }
+    reported_outcome(db_failed)
 }
 
 async fn cmd_update(json: bool, check: bool, force: bool, repo: &str) -> Result<()> {
@@ -2354,7 +2449,29 @@ mod tests {
     fn server_plugin_and_maintenance_commands_parse_with_defaults() {
         assert!(matches!(
             parse(&["serve"]).command,
-            Some(Command::Serve { ref host, port }) if host == "127.0.0.1" && port == DEFAULT_PORT
+            Some(Command::Serve { ref host, port, token: None, ref allow_origin, allow_keyless: false })
+                if host == "127.0.0.1" && port == DEFAULT_PORT && allow_origin.is_empty()
+        ));
+        assert!(matches!(
+            parse(&[
+                "serve",
+                "--token",
+                "s3cret",
+                "--allow-origin",
+                "http://localhost:5173",
+                "--allow-origin",
+                "https://app.example",
+            ])
+            .command,
+            Some(Command::Serve { token: Some(ref token), ref allow_origin, .. })
+                if token == "s3cret" && allow_origin.len() == 2
+        ));
+        assert!(matches!(
+            parse(&["serve", "--allow-keyless"]).command,
+            Some(Command::Serve {
+                allow_keyless: true,
+                ..
+            })
         ));
         assert!(matches!(
             parse(&["serve", "--port", "9100"]).command,
@@ -2362,7 +2479,17 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["mcp", "--read-only"]).command,
-            Some(Command::Mcp { read_only: true })
+            Some(Command::Mcp {
+                read_only: true,
+                max_output_chars: DEFAULT_MAX_OUTPUT_CHARS
+            })
+        ));
+        assert!(matches!(
+            parse(&["mcp", "--max-output-chars", "1000"]).command,
+            Some(Command::Mcp {
+                max_output_chars: 1000,
+                ..
+            })
         ));
         assert!(matches!(
             parse(&["update", "--check"]).command,
