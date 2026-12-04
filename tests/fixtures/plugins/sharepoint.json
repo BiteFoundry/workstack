@@ -1,0 +1,28 @@
+[
+  {
+    "id": "b!Xk3qLp0aT0-9mB2cD4eF6gH8iJ0kL2mN4oP6qR8sT0uV2wX4yZ6",
+    "name": "Documents",
+    "drive_type": "documentLibrary",
+    "site_id": "acme.sharepoint.com,8b5e0c2a-1d3f-4a6b-9c8d-7e6f5a4b3c2d,0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+    "site_name": "Product Team",
+    "web_url": "https://acme.sharepoint.com/sites/product/Shared%20Documents",
+    "owner_name": "Product Team Owners",
+    "quota_total": 27487790694400,
+    "quota_used": 1288490188,
+    "quota_remaining": 27486502204212,
+    "quota_state": "normal"
+  },
+  {
+    "id": "b!Pq7rSt9uV1wX3yZ5aB7cD9eF1gH3iJ5kL7mN9oP1qR3sT5uV7wX9",
+    "name": "OneDrive",
+    "drive_type": "business",
+    "site_id": null,
+    "site_name": null,
+    "web_url": "https://acme-my.sharepoint.com/personal/alex_park_example_com/Documents",
+    "owner_name": "Alex Park",
+    "quota_total": 1099511627776,
+    "quota_used": 5368709120,
+    "quota_remaining": 1094142918656,
+    "quota_state": "normal"
+  }
+]

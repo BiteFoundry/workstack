@@ -1,0 +1,22 @@
+{
+  "tasks": [
+    {
+      "note_path": "Projects/WorkStack.md",
+      "note_title": "WorkStack",
+      "line_no": 12,
+      "text": "Draft weekly template",
+      "checked": false
+    },
+    {
+      "note_path": "Daily/2026-12-03.md",
+      "note_title": "2026-12-03",
+      "line_no": 4,
+      "text": "Call Jihyun about the Q4 review",
+      "checked": false
+    }
+  ],
+  "returned": 2,
+  "total": 2,
+  "has_more": false,
+  "next_cursor": null
+}
