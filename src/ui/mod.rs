@@ -33,7 +33,7 @@ mod tests {
     use super::*;
     use crate::config::AppConfig;
     use crate::models::{InboxItem, InboxStatus, Priority, TaskStatus};
-    use crate::plugins::{builtin_manifests, PluginRegistry};
+    use crate::plugins::{builtin_manifests, PluginRegistry, PullReport};
     use crate::storage::{seed_demo_workspace, WorkStore, MANUAL_PLUGIN_ID};
     use crate::ui::state::{fmt_day, today, ModalState};
 
@@ -502,6 +502,73 @@ mod tests {
             panic!("expected Quick Add, got {:?}", state.modal);
         };
         assert_eq!(input, "Call 김 대리 @오늘");
+    }
+
+    #[test]
+    fn failed_detail_save_keeps_the_draft_open() {
+        let mut state = demo_state();
+        let id = state.selected_task_id().expect("selected task");
+        state.begin_detail_edit();
+        state.detail_draft = "unsaved notes".into();
+        state
+            .store
+            .delete_task(&id)
+            .expect("delete behind the UI's back");
+
+        state.commit_detail_edit();
+        assert!(state.detail_editing, "a failed save keeps the editor open");
+        assert_eq!(state.detail_draft, "unsaved notes");
+        assert!(has_toast(&state, "draft kept"));
+    }
+
+    #[test]
+    fn reader_convert_targets_the_item_being_read() {
+        let mut state = demo_state();
+        press(&mut state, '3');
+        let before = state.inbox.len();
+        handle_key(&mut state, key(KeyCode::Enter));
+        let read_id = match &state.modal {
+            Some(ModalState::Reader(reader)) => reader.item_id.clone(),
+            other => panic!("expected the Reader, got {other:?}"),
+        };
+        // A background reload moved the list cursor to another item.
+        state.inbox_selected = before - 1;
+        assert_ne!(state.inbox[state.inbox_selected].id, read_id);
+
+        press(&mut state, 'c');
+        assert_eq!(state.inbox.len(), before - 1);
+        assert!(
+            state.inbox.iter().all(|item| item.id != read_id),
+            "c converts the item on screen, not the one under the list cursor"
+        );
+    }
+
+    #[test]
+    fn pull_failures_are_reported_instead_of_up_to_date() {
+        let report = |plugin: &str, error: &str, muted: bool| PullReport {
+            plugin_id: plugin.into(),
+            fetched: 0,
+            inserted: 0,
+            error: Some(error.into()),
+            muted,
+            elapsed_ms: 1,
+        };
+        let registry = PluginRegistry::from_manifests(builtin_manifests(), &AppConfig::default());
+
+        let mut state = demo_state();
+        state.finish_pull(
+            registry.clone(),
+            &[report("teams", "exit status 1", false)],
+            None,
+        );
+        assert!(has_toast(&state, "Pull failed"));
+        assert!(has_toast(&state, "teams"));
+        assert!(!has_toast(&state, "up to date"));
+
+        let mut state = demo_state();
+        state.finish_pull(registry, &[report("outlook", "sign in needed", true)], None);
+        assert!(has_toast(&state, "outlook not pulled"));
+        assert!(!has_toast(&state, "up to date"));
     }
 
     #[test]

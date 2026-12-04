@@ -9,8 +9,9 @@ use std::path::Path;
 
 use bitefoundry_html::HtmlTheme;
 use bitefoundry_theme::{
-    detect_terminal_tier, editorial_dark, no_color, normalize_theme_id, resolve_named_theme,
-    BrandAccent, NamedThemeResolution, SemanticStyles, TerminalColorTier, ThemeTokens,
+    builtin_theme, detect_terminal_tier, editorial_dark, no_color, normalize_theme_id,
+    resolve_named_theme, resolve_named_theme_with_no_color, BrandAccent, NamedThemeResolution,
+    SemanticStyles, TerminalColorTier, ThemeTokens,
 };
 use ratatui::style::{Color, Modifier, Style};
 
@@ -18,6 +19,8 @@ use crate::models::{InboxStatus, Priority, TaskStatus};
 
 /// Theme id used when neither `--theme` nor the saved config names a theme.
 pub const DEFAULT_THEME_ID: &str = "editorial-dark";
+/// Theme id resolved for `--theme auto` and first runs: OSC 11 picks light or dark.
+pub const AUTO_THEME_ID: &str = "editorial-auto";
 
 /// WorkStack Emerald brand: `#34D399` on dark surfaces, `#059669` on light surfaces.
 pub const EMERALD_BRAND: BrandAccent = BrandAccent {
@@ -70,7 +73,8 @@ impl Default for Theme {
 
 impl Theme {
     /// Resolves the startup theme with canonical BiteFoundry precedence
-    /// (`NO_COLOR` > `--theme` > saved config > Emerald `editorial-dark`).
+    /// (`NO_COLOR` > `--theme` > saved config > Emerald `editorial-auto`, which probes the
+    /// terminal background so light terminals never get white-on-white text).
     pub fn resolve(
         theme_name: Option<&str>,
         cli_override: Option<&str>,
@@ -80,16 +84,34 @@ impl Theme {
         match resolve_named_theme(cli_override, theme_name, config_dir) {
             NamedThemeResolution::NoColor => Self::from_tokens(&no_color(), "no-color"),
             NamedThemeResolution::Resolved(tokens) => {
-                let id = cli_override
-                    .or(theme_name)
-                    .map(normalize_theme_id)
-                    .unwrap_or_else(|| DEFAULT_THEME_ID.to_string());
+                // Name the candidate that actually resolved: an unknown `--theme` falls back to
+                // the saved theme and must not keep the bad name.
+                let cli_resolves = cli_override.is_some_and(|cli| {
+                    matches!(
+                        resolve_named_theme_with_no_color(Some(cli), None, config_dir, false),
+                        NamedThemeResolution::Resolved(_)
+                    )
+                });
+                let id = if cli_resolves {
+                    cli_override
+                } else {
+                    theme_name
+                }
+                .map(normalize_theme_id)
+                .unwrap_or_else(|| DEFAULT_THEME_ID.to_string());
                 Self::from_tokens(&tokens, id).adapt_to_terminal(tier)
             }
             NamedThemeResolution::Auto | NamedThemeResolution::Unresolved => {
-                Self::default().adapt_to_terminal(tier)
+                Self::auto().adapt_to_terminal(tier)
             }
         }
+    }
+
+    /// `editorial-auto` (light or dark from the terminal background), else `editorial-dark`.
+    fn auto() -> Self {
+        builtin_theme(AUTO_THEME_ID).map_or_else(Self::default, |tokens| {
+            Self::from_tokens(&tokens, AUTO_THEME_ID)
+        })
     }
 
     /// Builds a theme from raw tokens, overlaying the Emerald brand on neutral presets.
@@ -153,15 +175,14 @@ impl Theme {
         }
     }
 
-    /// The Emerald brand colour for the current surface polarity.
+    /// The brand accent: Emerald on neutral presets, the curated theme's own accent otherwise,
+    /// already quantized for 256/16-colour terminals.
     pub fn brand(&self) -> Color {
         let t = self.styles.tokens();
         if t.no_color {
             Color::Reset
-        } else if t.ansi16_only {
-            Color::Green
         } else {
-            EMERALD_BRAND.primary(t.is_light())
+            t.accent
         }
     }
 
@@ -290,6 +311,24 @@ mod tests {
         assert_eq!(theme.brand(), Color::Rgb(52, 211, 153));
         let html = theme.to_html_theme();
         assert_eq!(html.heading, Color::Rgb(52, 211, 153));
+    }
+
+    #[test]
+    fn unknown_cli_theme_keeps_the_saved_theme_id() {
+        let dir = std::env::temp_dir();
+        let theme = Theme::resolve(Some("Nord"), Some("no-such-theme"), &dir);
+        if !theme.tokens().no_color {
+            assert_eq!(theme.theme_id, "nord");
+        }
+    }
+
+    #[test]
+    fn explicit_auto_resolves_editorial_auto() {
+        let dir = std::env::temp_dir();
+        let theme = Theme::resolve(Some("auto"), None, &dir);
+        if !theme.tokens().no_color {
+            assert_eq!(theme.theme_id, AUTO_THEME_ID);
+        }
     }
 
     #[test]

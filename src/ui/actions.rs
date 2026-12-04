@@ -199,7 +199,7 @@ const ACTIONS: &[Action] = &[
     act(ActionId::NextDay, &["l", "→", ">"], "Next day", "Review", REVIEW, 2, None),
     act(ActionId::Checkin, &["C"], "Check in (arrival time)", "Review", GLOBAL, 55, Some("Check-in")),
     act(ActionId::Worklog, &["w"], "Log work (~30m adds minutes)", "Review", GLOBAL, 56, Some("Log")),
-    act(ActionId::Checkpoint, &["k"], "Structured checkpoint", "Review", REVIEW, 3, Some("Checkpoint")),
+    act(ActionId::Checkpoint, &["K"], "Structured checkpoint", "Review", REVIEW, 3, Some("Checkpoint")),
     act(ActionId::CopyReport, &["r"], "Copy daily review Markdown", "Review", REVIEW, 4, Some("Copy MD")),
     // ── Objectives ──
     act(ActionId::KrIncrease, &["+"], "Key result +5%", "Objectives", OKRS, 1, Some("KR +5%")),
@@ -250,14 +250,21 @@ pub static WORKSTACK_ACTIONS: &[ActionDescriptor<ActionId, ActionScope>] = ACTIO
 pub const REGISTRY: ActionRegistry<ActionId, ActionScope> = ActionRegistry::new(ACTIONS);
 
 /// Clickable bottom-bar hints for `scope`: `(keycaps, label, action)` sorted by priority.
-pub fn hint_actions(scope: ActionScope) -> Vec<(String, &'static str, ActionId)> {
+/// Status-line hints for `scope`; `ascii` drops non-ASCII key aliases (`→`, `↑`).
+pub fn hint_actions(scope: ActionScope, ascii: bool) -> Vec<(String, &'static str, ActionId)> {
     let mut items: Vec<(u8, usize, String, &'static str, ActionId)> = REGISTRY
         .for_scope(scope)
         .into_iter()
         .enumerate()
         .filter_map(|(idx, a)| {
+            let keys: Vec<&str> = a
+                .keys
+                .iter()
+                .copied()
+                .filter(|k| !ascii || k.is_ascii())
+                .collect();
             a.hint_label
-                .map(|label| (a.priority, idx, a.keys.join("/"), label, a.id))
+                .map(|label| (a.priority, idx, keys.join("/"), label, a.id))
         })
         .collect();
     items.sort_by_key(|(prio, idx, ..)| (*prio, *idx));
@@ -296,10 +303,22 @@ mod tests {
 
     #[test]
     fn scoped_hints_prioritise_one_key_actions() {
-        let focus = hint_actions(ActionScope::Focus);
+        let focus = hint_actions(ActionScope::Focus, false);
         assert_eq!(focus.first().map(|h| h.2), Some(ActionId::Start));
-        let inbox = hint_actions(ActionScope::Inbox);
+        let inbox = hint_actions(ActionScope::Inbox, false);
         assert_eq!(inbox.first().map(|h| h.2), Some(ActionId::InboxConvert));
         assert!(inbox.iter().all(|h| h.2 != ActionId::Drop));
+    }
+
+    #[test]
+    fn checkpoint_is_shift_k_everywhere_so_k_always_scrolls() {
+        for action in WORKSTACK_ACTIONS {
+            if action.id == ActionId::Checkpoint {
+                assert_eq!(action.keys, ["K"], "{}", action.label);
+            }
+            if action.keys.contains(&"k") {
+                assert_eq!(action.id, ActionId::MoveUp, "{}", action.label);
+            }
+        }
     }
 }

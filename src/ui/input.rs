@@ -14,12 +14,14 @@ use bitefoundry_tui_chrome::{
     LeaderState, WHICH_KEY_TIMEOUT,
 };
 use bitefoundry_tui_mouse::{
-    extract_selection_text, ClickKind, DragDropOutcome, DragStep, DropFeedback, DropPosition,
+    divider_hit_rect, extract_selection_text, ClickKind, DragDropOutcome, DragStep, DropFeedback,
+    DropPosition, ScrollbarGeom,
 };
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::sanitize_workspace_name;
 use crate::models::TaskStatus;
@@ -27,7 +29,7 @@ use crate::ui::actions::{ActionId, REGISTRY};
 use crate::ui::state::{
     ActiveView, AppState, FrameButton, HitTarget, InspectorTab, ModalState, ObjTreeRow, PaneFocus,
     PromptKind, ReaderState, ReaderTarget, DIVIDER_INSPECTOR, DIVIDER_SIDEBAR, INSPECTOR_MIN_WIDTH,
-    SCROLL_INSPECTOR, SCROLL_MAIN, SIDEBAR_MIN_WIDTH,
+    SCROLL_BOARD, SCROLL_INSPECTOR, SCROLL_MAIN, SCROLL_READER, SIDEBAR_MIN_WIDTH,
 };
 use crate::ui::theme::Theme;
 
@@ -172,7 +174,6 @@ fn map_char(state: &AppState, ch: char) -> Option<ActionId> {
         'w' => ActionId::Worklog,
         'K' => ActionId::Checkpoint,
         'j' => ActionId::MoveDown,
-        'k' if view == ActiveView::Review && main => ActionId::Checkpoint,
         'k' => ActionId::MoveUp,
         's' => ActionId::Start,
         'd' => ActionId::Done,
@@ -246,6 +247,14 @@ pub fn dispatch(state: &mut AppState, action: ActionId) {
         ActionId::Drop => state.set_selected_task_status(TaskStatus::Dropped),
         ActionId::Reopen => state.set_selected_task_status(TaskStatus::Open),
         ActionId::CyclePriority => state.cycle_selected_priority(),
+        // The `e Edit` hint on a key-result row means "set progress", exactly like the key.
+        ActionId::EditDetail
+            if state.active_view == ActiveView::Objectives
+                && state.pane_focus != PaneFocus::Inspector
+                && matches!(state.selected_obj_row(), Some(ObjTreeRow::KeyResult { .. })) =>
+        {
+            state.open_prompt(PromptKind::SetKrExact);
+        }
         ActionId::EditDetail => state.begin_detail_edit(),
         ActionId::Delete => state.request_delete(),
         ActionId::AddStep => state.open_prompt(PromptKind::NewSubtask),
@@ -500,8 +509,10 @@ fn edit_line(input: &mut String, cursor: &mut usize, key: KeyEvent) -> LineEdit 
 
 /// Inline Markdown editor for task details. `Esc` / `Ctrl+S` save (nothing is ever lost).
 fn handle_editor_key(state: &mut AppState, key: KeyEvent) {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    match key.code {
+    // Save chords also work with a Korean layout active (Ctrl+ㄴ → Ctrl+S); text stays raw.
+    let chord = normalize_ime_key(key);
+    let ctrl = chord.modifiers.contains(KeyModifiers::CONTROL);
+    match chord.code {
         KeyCode::Esc => {
             state.commit_detail_edit();
             return;
@@ -522,7 +533,8 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) {
         .get(at..)
         .and_then(|tail| tail.find('\n'))
         .map_or(draft.len(), |idx| at + idx);
-    let column = draft.get(line_start..at).map_or(0, |s| s.chars().count());
+    // Display column, so Up/Down stay visually aligned across Hangul (2-cell) and ASCII lines.
+    let column = draft.get(line_start..at).map_or(0, UnicodeWidthStr::width);
     match key.code {
         KeyCode::Enter => insert_text(draft, &mut at, "\n"),
         KeyCode::Tab => insert_text(draft, &mut at, "  "),
@@ -573,11 +585,21 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) {
     state.detail_cursor = at;
 }
 
-/// Byte offset `cols` characters into `text[start..end]` (clamped to `end`).
+/// Byte offset of display column `cols` within `text[start..end]` (clamped to `end`; a wide
+/// character straddling the column is not split).
 fn advance_cols(text: &str, start: usize, end: usize, cols: usize) -> usize {
-    text.get(start..end)
-        .and_then(|line| line.char_indices().nth(cols))
-        .map_or(end, |(idx, _)| start + idx)
+    let Some(line) = text.get(start..end) else {
+        return end;
+    };
+    let mut used = 0;
+    for (idx, ch) in line.char_indices() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > cols {
+            return start + idx;
+        }
+        used += w;
+    }
+    end
 }
 
 // ───────────────────────────── Modals ─────────────────────────────
@@ -645,7 +667,7 @@ fn modal_key(state: &mut AppState, modal: &mut ModalState, key: KeyEvent) -> boo
             inbox_id,
             tasks,
             selected,
-        } => match key.code {
+        } => match normalize_ime_key(key).code {
             KeyCode::Esc | KeyCode::Char('q') => false,
             KeyCode::Char('c') if ctrl => false,
             KeyCode::Up | KeyCode::Char('k') => {
@@ -669,10 +691,10 @@ fn modal_key(state: &mut AppState, modal: &mut ModalState, key: KeyEvent) -> boo
             selected,
             creating,
             new_name,
+            new_cursor,
         } => {
             if *creating {
-                let mut cursor = new_name.len();
-                return match edit_line(new_name, &mut cursor, key) {
+                return match edit_line(new_name, new_cursor, key) {
                     LineEdit::Submit if new_name.trim().is_empty() => {
                         state.toasts.info("Type a workspace name first");
                         true
@@ -684,12 +706,13 @@ fn modal_key(state: &mut AppState, modal: &mut ModalState, key: KeyEvent) -> boo
                     LineEdit::Cancel => {
                         *creating = false;
                         new_name.clear();
+                        *new_cursor = 0;
                         true
                     }
                     LineEdit::Changed | LineEdit::Unchanged | LineEdit::Up | LineEdit::Down => true,
                 };
             }
-            match key.code {
+            match normalize_ime_key(key).code {
                 KeyCode::Esc | KeyCode::Char('q') => false,
                 KeyCode::Char('c') if ctrl => false,
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -738,7 +761,7 @@ fn modal_key(state: &mut AppState, modal: &mut ModalState, key: KeyEvent) -> boo
             ThemePickerOutcome::None | ThemePickerOutcome::FilterChanged => true,
         },
         ModalState::Help { scroll } => {
-            match key.code {
+            match normalize_ime_key(key).code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') => return false,
                 KeyCode::Char('c') if ctrl => return false,
                 KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
@@ -826,14 +849,18 @@ fn run_reader_action(state: &mut AppState, reader: &ReaderState, action: ActionI
             }
             true
         }
-        ActionId::InboxConvert if matches!(reader.target, ReaderTarget::Inbox(_)) => {
-            state.convert_selected_inbox();
-            false
-        }
-        ActionId::InboxDismiss if matches!(reader.target, ReaderTarget::Inbox(_)) => {
-            state.dismiss_selected_inbox();
-            false
-        }
+        // `c` / `x` act on the item being read, never on whatever the list cursor points at.
+        ActionId::InboxConvert | ActionId::InboxDismiss => match &reader.target {
+            ReaderTarget::Inbox(id) => {
+                if action == ActionId::InboxConvert {
+                    state.convert_inbox_by_id(id);
+                } else {
+                    state.dismiss_inbox_by_id(id);
+                }
+                false
+            }
+            ReaderTarget::Task(_) => true,
+        },
         ActionId::EditDetail if matches!(reader.target, ReaderTarget::Task(_)) => {
             state.pane_focus = PaneFocus::Inspector;
             state.inspector_tab = InspectorTab::Details;
@@ -901,10 +928,13 @@ pub fn handle_paste(state: &mut AppState, text: &str) {
             *selected = 0;
         }
         ModalState::WorkspacePicker {
-            creating, new_name, ..
+            creating,
+            new_name,
+            new_cursor,
+            ..
         } => {
             *creating = true;
-            new_name.push_str(&one_line);
+            insert_text(new_name, new_cursor, &one_line);
         }
         ModalState::ThemePicker { state: picker, .. } => {
             if let ThemePickerOutcome::PreviewChanged(id) = picker.handle_paste(&one_line) {
@@ -933,32 +963,103 @@ fn single_line(text: &str) -> String {
 // ───────────────────────────── Mouse ─────────────────────────────
 
 /// Routes one mouse event (hover, clicks, divider/scrollbar drags, board drag-and-drop,
-/// drag-to-select copy, and wheel scrolling).
-pub fn handle_mouse(state: &mut AppState, mouse: MouseEvent) {
+/// drag-to-select copy, and wheel scrolling). Returns `true` when a redraw is needed: plain
+/// pointer moves only redraw when the hovered target changes.
+pub fn handle_mouse(state: &mut AppState, mouse: MouseEvent) -> bool {
     let pos = Position::new(mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::Moved => {
+            let before = hover_target(state);
             let _ = state.hover.set_coords(mouse.column, mouse.row);
+            hover_target(state) != before
         }
         MouseEventKind::Down(MouseButton::Left) => {
             let _ = state.hover.set_coords(mouse.column, mouse.row);
             on_left_down(state, pos);
+            true
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             let _ = state.hover.set_coords(mouse.column, mouse.row);
             on_left_drag(state, pos);
+            true
         }
-        MouseEventKind::Up(MouseButton::Left) => on_left_up(state, pos),
-        MouseEventKind::ScrollDown => on_wheel(state, pos, 1),
-        MouseEventKind::ScrollUp => on_wheel(state, pos, -1),
-        _ => {}
+        MouseEventKind::Up(MouseButton::Left) => {
+            on_left_up(state, pos);
+            true
+        }
+        MouseEventKind::ScrollDown => {
+            on_wheel(state, pos, 1);
+            true
+        }
+        MouseEventKind::ScrollUp => {
+            on_wheel(state, pos, -1);
+            true
+        }
+        _ => false,
     }
+}
+
+/// What the pointer visibly highlights: the topmost hit region under it (plus the theme
+/// picker row, which is laid out outside the hit map).
+fn hover_target(state: &AppState) -> (Option<(Rect, HitTarget)>, Option<usize>) {
+    let Some(pos) = state.hover.pos else {
+        return (None, None);
+    };
+    let picker_row = match &state.modal {
+        Some(ModalState::ThemePicker { layout, .. }) => layout.row_at(pos.x, pos.y),
+        _ => None,
+    };
+    let hit = state
+        .hits
+        .entries()
+        .iter()
+        .rev()
+        .find(|(rect, _)| rect.contains(pos))
+        .map(|(rect, target)| (*rect, *target));
+    (hit, picker_row)
+}
+
+/// Every scrollbar the current frame exposes, with its routing id.
+fn scrollbars(state: &AppState) -> Vec<(u8, ScrollbarGeom)> {
+    let rects = &state.pane_rects;
+    if state.modal.is_some() {
+        return rects
+            .reader_scrollbar
+            .map(|geom| (SCROLL_READER, geom))
+            .into_iter()
+            .collect();
+    }
+    let board = (SCROLL_BOARD..).zip(rects.board_scrollbars);
+    [
+        (SCROLL_MAIN, rects.main_scrollbar),
+        (SCROLL_INSPECTOR, rects.inspector_scrollbar),
+    ]
+    .into_iter()
+    .chain(board)
+    .filter_map(|(id, geom)| geom.map(|geom| (id, geom)))
+    .collect()
+}
+
+/// Scrollbar track click (pages / jumps) or thumb grab (starts a drag). `true` if handled.
+fn click_scrollbar(state: &mut AppState, pos: Position) -> bool {
+    let Some((id, geom)) = scrollbars(state)
+        .into_iter()
+        .find(|(_, geom)| geom.track.contains(pos))
+    else {
+        return false;
+    };
+    if let Some(offset) = state.scrollbar_drag.handle_click(id, geom, pos.y) {
+        apply_scroll(state, id, offset);
+    }
+    true
 }
 
 fn on_left_down(state: &mut AppState, pos: Position) {
     let click = state.clicks.record(pos);
     if state.modal.is_some() {
-        click_modal(state, pos, click);
+        if !click_scrollbar(state, pos) {
+            click_modal(state, pos, click);
+        }
         return;
     }
     if state.selection.pane().is_some() {
@@ -967,15 +1068,18 @@ fn on_left_down(state: &mut AppState, pos: Position) {
     let rects = state.pane_rects;
     let in_body = rects.body.contains(pos);
 
-    // Pane dividers.
+    // Pane dividers: a 3-cell grab target around each 1-cell divider.
     if in_body {
-        if rects.sidebar_divider_x == Some(pos.x) {
+        let grab = |x: Option<u16>| {
+            x.is_some_and(|x| divider_hit_rect(x, rects.body.y, rects.body.height, 1).contains(pos))
+        };
+        if grab(rects.sidebar_divider_x) {
             state
                 .divider_drag
                 .start(DIVIDER_SIDEBAR, pos.x, rects.sidebar.width);
             return;
         }
-        if rects.inspector_divider_x == Some(pos.x) {
+        if grab(rects.inspector_divider_x) {
             state
                 .divider_drag
                 .start(DIVIDER_INSPECTOR, pos.x, rects.inspector.width);
@@ -983,20 +1087,8 @@ fn on_left_down(state: &mut AppState, pos: Position) {
         }
     }
 
-    // Scrollbars (track click pages / jumps, thumb grab starts a drag).
-    for (id, geom) in [
-        (SCROLL_MAIN, rects.main_scrollbar),
-        (SCROLL_INSPECTOR, rects.inspector_scrollbar),
-    ] {
-        let Some(geom) = geom else {
-            continue;
-        };
-        if geom.track.contains(pos) {
-            if let Some(offset) = state.scrollbar_drag.handle_click(id, geom, pos.y) {
-                apply_scroll(state, id, offset);
-            }
-            return;
-        }
+    if click_scrollbar(state, pos) {
+        return;
     }
 
     // Clicking anywhere outside the editor saves the inline draft.
@@ -1409,6 +1501,25 @@ fn move_main_selection(state: &mut AppState, delta: isize) {
 
 /// Applies a scrollbar click/drag offset (line-based) to the owning pane.
 fn apply_scroll(state: &mut AppState, id: u8, offset: usize) {
+    if id == SCROLL_READER {
+        if let Some(ModalState::Reader(reader)) = state.modal.as_mut() {
+            reader.scroll = offset;
+        }
+        return;
+    }
+    if let Some(col) = id
+        .checked_sub(SCROLL_BOARD)
+        .map(usize::from)
+        .filter(|col| *col < 4)
+    {
+        // Two lines per card.
+        let last = state.board_tasks[col].len().saturating_sub(1);
+        state.board_col = col;
+        state.board_row[col] = (offset / 2).min(last);
+        state.board_offset[col] = offset;
+        state.sync_inspector();
+        return;
+    }
     if id == SCROLL_INSPECTOR {
         if state.inspector_tab == InspectorTab::Steps {
             let len = state

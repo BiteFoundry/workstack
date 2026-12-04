@@ -27,7 +27,7 @@ use tokio::time::{sleep_until, Instant as TokioInstant};
 
 use crate::config::{config_dir, user_plugins_dir, workspace_db_path, AppConfig};
 use crate::plugins::{
-    pull_all_into_store, read_plugin_item, PluginRegistry, DEFAULT_READ_TIMEOUT_SECS,
+    pull_all_into_store, read_plugin_item, PluginRegistry, PullReport, DEFAULT_READ_TIMEOUT_SECS,
 };
 use crate::storage::WorkStore;
 use crate::ui::state::{PendingHandoff, PendingRead};
@@ -78,6 +78,8 @@ pub async fn run_tui(store: WorkStore, config: AppConfig, opts: TuiLaunchOptions
     };
 
     let result = event_loop(&mut state, &mut screen, events).await;
+    // Input EOF, quit or a draw error: never drop an open inline detail draft.
+    state.commit_detail_edit();
     // Field order stops the input reader before the guard restores the terminal.
     drop(screen);
     result
@@ -139,8 +141,10 @@ impl<B: Backend> Screen<B> {
 
 /// Outcome of a background app pull, applied on the UI thread.
 struct PullDone {
+    /// Workspace the pull wrote into; completions for another workspace are ignored.
+    workspace: String,
     registry: PluginRegistry,
-    reports: usize,
+    reports: Vec<PullReport>,
     only: Option<String>,
     error: Option<String>,
 }
@@ -228,6 +232,7 @@ async fn event_loop<B: Backend>(
         tokio::select! {
             received = events.recv() => {
                 let Some(event) = received else {
+                    state.commit_detail_edit();
                     break;
                 };
                 backlog.push(event);
@@ -285,9 +290,10 @@ fn process_backlog<B: Backend>(
         }
         let invalidated = batch.iter().any(event_invalidates_hitmap);
         for event in batch {
-            handle_event(state, event);
+            if handle_event(state, event) {
+                screen.dirty = true;
+            }
         }
-        screen.dirty = true;
         if invalidated && !backlog.is_empty() {
             screen.render(state, true)?;
         }
@@ -299,13 +305,21 @@ fn is_burst_candidate(event: &Event) -> bool {
     matches!(event, Event::Key(key) if PasteBurstDetector::is_candidate_key(key))
 }
 
-fn handle_event(state: &mut AppState, event: Event) {
+/// Applies one terminal event; returns `true` when the screen needs a redraw (pointer moves
+/// only redraw when they change the hover target or a drag).
+fn handle_event(state: &mut AppState, event: Event) -> bool {
     match event {
-        Event::Key(key) => ui::handle_key(state, key),
+        Event::Key(key) => {
+            ui::handle_key(state, key);
+            true
+        }
         Event::Mouse(mouse) => ui::handle_mouse(state, mouse),
-        Event::Paste(text) => ui::handle_paste(state, &text),
-        // Resize / focus changes only need the redraw the caller already schedules.
-        _ => {}
+        Event::Paste(text) => {
+            ui::handle_paste(state, &text);
+            true
+        }
+        // Resize / focus changes only need a redraw.
+        _ => true,
     }
 }
 
@@ -384,10 +398,11 @@ fn spawn_read(state: &mut AppState, req: PendingRead, tx: UnboundedSender<ReadDo
 fn spawn_pull(state: &mut AppState, only: Option<String>, tx: UnboundedSender<PullDone>) {
     let store = state.store.clone();
     let config = state.config.clone();
+    let workspace = state.workspace.clone();
     let spawned = thread::Builder::new()
         .name("workstack-pull".to_string())
         .spawn(move || {
-            let done = run_pull(&store, &config, only);
+            let done = run_pull(&store, &config, workspace, only);
             let _ = tx.send(done);
         });
     if let Err(err) = spawned {
@@ -398,7 +413,12 @@ fn spawn_pull(state: &mut AppState, only: Option<String>, tx: UnboundedSender<Pu
     }
 }
 
-fn run_pull(store: &WorkStore, config: &AppConfig, only: Option<String>) -> PullDone {
+fn run_pull(
+    store: &WorkStore,
+    config: &AppConfig,
+    workspace: String,
+    only: Option<String>,
+) -> PullDone {
     let mut registry = PluginRegistry::load(config, &user_plugins_dir());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -406,8 +426,9 @@ fn run_pull(store: &WorkStore, config: &AppConfig, only: Option<String>) -> Pull
     match runtime {
         Ok(runtime) => {
             let pull = pull_all_into_store(&mut registry, store, only.as_deref());
-            let reports = runtime.block_on(pull).len();
+            let reports = runtime.block_on(pull);
             PullDone {
+                workspace,
                 registry,
                 reports,
                 only,
@@ -415,8 +436,9 @@ fn run_pull(store: &WorkStore, config: &AppConfig, only: Option<String>) -> Pull
             }
         }
         Err(err) => PullDone {
+            workspace,
             registry,
-            reports: 0,
+            reports: Vec::new(),
             only,
             error: Some(err.to_string()),
         },
@@ -424,8 +446,12 @@ fn run_pull(store: &WorkStore, config: &AppConfig, only: Option<String>) -> Pull
 }
 
 fn apply_pull(state: &mut AppState, done: PullDone) {
+    if done.workspace != state.workspace {
+        // Finished after a workspace switch: its registry and counts belong elsewhere.
+        return;
+    }
     match done.error {
-        None => state.finish_pull(done.registry, done.reports, done.only),
+        None => state.finish_pull(done.registry, &done.reports, done.only),
         Some(err) => {
             state.plugin_pull_in_flight = false;
             state.toasts.error(format!("App pull failed: {err}"));
@@ -459,15 +485,18 @@ fn switch_workspace(state: &mut AppState, name: &str) {
 
     let theme = state.theme.clone();
     let mut next = AppState::new(store, config, name, false, theme, state.icons);
+    // Keep reader request ids monotonic so a late fetch never lands in a new Reader.
+    next.reader_request_seq = state.reader_request_seq;
     next.sidebar_width = state.sidebar_width;
     next.inspector_width = state.inspector_width;
     next.zoomed = state.zoomed;
     next.set_view(state.active_view);
-    let message = match saved {
-        Ok(()) => format!("Switched to {name}"),
-        Err(err) => format!("Switched to {name} · not saved as default: {err:#}"),
-    };
-    next.toasts.success(message);
+    match saved {
+        Ok(()) => next.toasts.success(format!("Switched to {name}")),
+        Err(err) => next.toasts.warn(format!(
+            "Switched to {name} · not saved as default: {err:#}"
+        )),
+    }
     next.request_pull(None);
     *state = next;
 }
