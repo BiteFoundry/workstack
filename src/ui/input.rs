@@ -11,7 +11,7 @@ use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{detect_terminal_tier, ThemePickerOutcome, ThemePickerState};
 use bitefoundry_tui_chrome::{
     is_actionable_key, normalize_ime_key, printable_text_char, truncate_width, ConfirmOutcome,
-    LeaderState, WHICH_KEY_TIMEOUT,
+    LeaderState, PaletteOutcome, WHICH_KEY_TIMEOUT,
 };
 use bitefoundry_tui_mouse::{
     divider_hit_rect, extract_selection_text, ClickKind, DragDropOutcome, DragStep, DropFeedback,
@@ -105,7 +105,8 @@ fn map_key(state: &AppState, key: KeyEvent) -> Option<ActionId> {
     if mods.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('z' | 'Z') => Some(ActionId::Undo),
-            KeyCode::Char('f' | 'F' | 'k' | 'K') => Some(ActionId::Search),
+            KeyCode::Char('k' | 'K') => Some(ActionId::CommandPalette),
+            KeyCode::Char('f' | 'F') => Some(ActionId::Search),
             KeyCode::Char('d' | 'D') => Some(ActionId::PageDown),
             KeyCode::Char('u' | 'U') => Some(ActionId::PageUp),
             _ => None,
@@ -161,6 +162,7 @@ fn map_char(state: &AppState, ch: char) -> Option<ActionId> {
         'a' => ActionId::QuickAdd,
         'u' => ActionId::Undo,
         'W' => ActionId::Workspaces,
+        'i' => ActionId::ToggleInspector,
         'z' => ActionId::ToggleZoom,
         '1' => ActionId::ViewFocus,
         '2' => ActionId::ViewBoard,
@@ -215,6 +217,7 @@ pub fn dispatch(state: &mut AppState, action: ActionId) {
     match action {
         ActionId::Quit => state.should_quit = true,
         ActionId::Help => state.modal = Some(ModalState::Help { scroll: 0 }),
+        ActionId::CommandPalette => state.open_command_palette(),
         ActionId::ThemePicker => state.open_theme_picker(),
         ActionId::Search => state.open_search(),
         ActionId::QuickAdd => state.open_quick_add(""),
@@ -222,6 +225,7 @@ pub fn dispatch(state: &mut AppState, action: ActionId) {
         ActionId::Workspaces => state.open_workspace_picker(),
         ActionId::CyclePane => state.cycle_pane(true),
         ActionId::CyclePaneBack => state.cycle_pane(false),
+        ActionId::ToggleInspector => state.toggle_inspector(),
         ActionId::ToggleZoom => state.zoomed = !state.zoomed,
         ActionId::Back => back(state),
         ActionId::ViewFocus | ActionId::GoFocus => state.set_view(ActiveView::Focus),
@@ -784,6 +788,19 @@ fn modal_key(state: &mut AppState, modal: &mut ModalState, key: KeyEvent) -> boo
             }
             ConfirmOutcome::Ignored => true,
         },
+        ModalState::CommandPalette {
+            state: palette,
+            actions,
+        } => match palette.handle_key(key) {
+            PaletteOutcome::Selected(idx) => {
+                if let Some(&action) = actions.get(idx) {
+                    dispatch(state, action);
+                }
+                false
+            }
+            PaletteOutcome::Handled => true,
+            PaletteOutcome::Closed => false,
+        },
         ModalState::Reader(reader) => {
             let key = normalize_ime_key(key);
             match key.code {
@@ -940,6 +957,9 @@ pub fn handle_paste(state: &mut AppState, text: &str) {
             if let ThemePickerOutcome::PreviewChanged(id) = picker.handle_paste(&one_line) {
                 preview_theme(state, picker, &id);
             }
+        }
+        ModalState::CommandPalette { state: palette, .. } => {
+            palette.handle_paste(&one_line);
         }
         ModalState::ConfirmDelete { .. }
         | ModalState::Help { .. }
@@ -1129,6 +1149,8 @@ fn click_target(state: &mut AppState, target: HitTarget, pos: Position, click: C
     let double = click.is_double();
     match target {
         HitTarget::Tab(idx) => state.set_view(ActiveView::from_index(idx)),
+        HitTarget::FrameButton(FrameButton::Palette) => state.open_command_palette(),
+        HitTarget::FrameButton(FrameButton::Inspector) => state.toggle_inspector(),
         HitTarget::FrameButton(FrameButton::Theme) => state.open_theme_picker(),
         HitTarget::FrameButton(FrameButton::Help) => dispatch(state, ActionId::Help),
         HitTarget::Pane(pane) => focus_pane(state, pane),
@@ -1351,6 +1373,24 @@ fn click_modal(state: &mut AppState, pos: Position, click: ClickKind) {
             _ => inside,
         },
         ModalState::Help { .. } => inside,
+        ModalState::CommandPalette {
+            state: palette,
+            actions,
+        } => match hit {
+            Some(HitTarget::ModalRow(idx)) => {
+                let filtered = palette.filtered_indices();
+                if let Some(&orig_idx) = filtered.get(idx) {
+                    palette.select(idx);
+                    if let Some(&action) = actions.get(orig_idx) {
+                        dispatch(state, action);
+                    }
+                    false
+                } else {
+                    inside
+                }
+            }
+            _ => inside,
+        },
         ModalState::Reader(reader) => match hit {
             Some(HitTarget::ReaderAction(action)) => run_reader_action(state, reader, action),
             _ => inside,

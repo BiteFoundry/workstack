@@ -11,10 +11,9 @@ use bitefoundry_runtime::{sanitize_terminal_inline, sanitize_terminal_text};
 use bitefoundry_theme::draw_theme_picker_layout;
 use bitefoundry_tui_chrome::{
     centered_modal_rect, clear_box_area, draw_rounded_frame, paint_vertical_divider,
-    render_confirm_modal_with_layout, render_help_modal, render_responsive_keycap_hints_clickable,
-    render_section_header, render_which_key_for_leader, selection_offset, truncate_width_ascii,
-    wrap_plain_text, FrameHeader, FrameHint, FrameStyles, FrameTab, HelpModalConfig, IconSet,
-    ToastLevel,
+    render_confirm_modal_with_layout, render_help_modal, render_which_key_for_leader,
+    selection_offset, truncate_width_ascii, wrap_plain_text, FrameHeader, FrameHint, FrameStyles,
+    FrameTab, HelpModalConfig, IconSet, ToastLevel,
 };
 use bitefoundry_tui_mouse::{
     render_drag_drop_overlay, render_scrollbar, render_selection_highlight, HitMap, LinkHitMap,
@@ -56,6 +55,11 @@ const EDIT_HINTS: &[HintItem<'static>] = &[
     ("Esc", "save", None),
     ("Ctrl+S", "save", None),
     ("Enter", "newline", None),
+];
+const PALETTE_HINTS: &[HintItem<'static>] = &[
+    ("↑↓", "move", None),
+    ("Enter", "run", None),
+    ("Esc", "close", None),
 ];
 const QUICK_ADD_HINTS: &[HintItem<'static>] = &[("Enter", "add", None), ("Esc", "cancel", None)];
 const PROMPT_HINTS: &[HintItem<'static>] = &[("Enter", "save", None), ("Esc", "cancel", None)];
@@ -176,9 +180,42 @@ impl Ctx<'_> {
 
     const fn marker(&self) -> &'static str {
         if self.ascii {
-            ">"
+            "|"
         } else {
-            "▸"
+            "▎"
+        }
+    }
+
+    fn app_dot(&self, plugin_id: &str) -> (String, Style) {
+        if self.ascii {
+            let badge = match plugin_id {
+                "outlook" => "M",
+                "teams" => "T",
+                "linear" => "L",
+                "atlassian" => "J",
+                "obsidian" => "O",
+                "notion" => "N",
+                "gdocs" => "G",
+                "onenote" => "1",
+                "sharepoint" => "S",
+                "manual" | "" => "*",
+                other => other.get(..1).unwrap_or("?"),
+            };
+            (format!("[{badge}]"), self.muted())
+        } else {
+            (
+                "●".to_string(),
+                self.theme.fg(self.theme.app_dot_color(plugin_id)),
+            )
+        }
+    }
+
+    /// Background for a section/surface container when writing styled text over a toned pane.
+    fn on_surface(&self, style: Style, bg: ratatui::style::Color) -> Style {
+        if self.theme.supports_tonal_surfaces() && bg != ratatui::style::Color::Reset {
+            style.bg(bg)
+        } else {
+            style
         }
     }
 
@@ -361,7 +398,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         let buf = frame.buffer_mut();
         buf.set_style(area, theme.tokens().canvas_style());
         let view: &AppState = state;
-        let body = draw_chrome(buf, area, view, &ctx, &mut out);
+        let body = draw_top_bar(buf, area, view, &ctx, &mut out);
         out.rects.body = body;
         if body.width >= 8 && body.height >= 3 {
             draw_body(buf, body, view, &ctx, &mut out);
@@ -453,63 +490,129 @@ fn tab_labels(state: &AppState, width: u16, title: &str) -> Vec<String> {
     labels
 }
 
-fn draw_chrome(
+/// Borderless 1-row top header bar on `surface_bar`.
+///
+/// Single navigation rule: when the left sidebar is visible, the top bar stays calm (brand +
+/// workspace chip + current view breadcrumb + right action pills). When the sidebar auto-hides
+/// on narrow terminals (or when zoomed), compact clickable tabs appear here instead.
+fn draw_top_bar(
     buf: &mut Buffer,
     area: Rect,
     state: &AppState,
     ctx: &Ctx<'_>,
     out: &mut Out,
 ) -> Rect {
-    let title = format!(
-        "WorkStack{}{}",
-        ctx.sep(),
-        sanitize_terminal_inline(&state.workspace)
-    );
-    let tabs: Vec<FrameTab> = ActiveView::ALL
-        .into_iter()
-        .zip(tab_labels(state, area.width, &title))
-        .enumerate()
-        .map(|(index, (view, label))| FrameTab {
-            index,
-            label,
-            active: view == state.active_view,
-        })
-        .collect();
+    if area.width < 8 || area.height < 3 {
+        return Rect::ZERO;
+    }
+    let bar = row_at(area, 0);
+    let bar_bg = ctx.theme.bar_bg();
+    buf.set_style(bar, ctx.theme.surface_bar());
+
+    // Measure right-aligned surface pills first so left content never collides.
+    let palette_open = matches!(state.modal, Some(ModalState::CommandPalette { .. }));
     let picker_open = matches!(state.modal, Some(ModalState::ThemePicker { .. }));
     let help_open = matches!(state.modal, Some(ModalState::Help { .. }));
-    let hints = [
-        FrameHint {
-            key: "T".to_string(),
-            label: "Theme".to_string(),
-            button: FrameButton::Theme,
-            active: picker_open,
-        },
-        FrameHint {
-            key: "?".to_string(),
-            label: "Help".to_string(),
-            button: FrameButton::Help,
-            active: help_open,
-        },
-    ];
-    let header = FrameHeader {
-        title_prefix: &title,
-        mode_badge: state
-            .demo
-            .then_some((" DEMO ", ctx.theme.brand_pill(false))),
-        tabs: &tabs,
-        hints: &hints,
-    };
-    let mut styles = ctx.fs;
-    styles.title = ctx.brand();
-    draw_rounded_frame(
+    let mut right_pills: Vec<(&str, &str, FrameButton, bool)> = Vec::new();
+    if area.width >= 96 {
+        right_pills.push(("Ctrl+K", "Commands", FrameButton::Palette, palette_open));
+    }
+    right_pills.push(("T", "Theme", FrameButton::Theme, picker_open));
+    if area.width >= 76 {
+        right_pills.push(("?", "Help", FrameButton::Help, help_open));
+    }
+
+    let pad_x: u16 = if area.width >= 60 { 2 } else { 1 };
+    let mut right_cursor = bar.right().saturating_sub(pad_x);
+    let min_left_x = bar.x.saturating_add(pad_x).saturating_add(16);
+    let mut placed: Vec<(&str, &str, FrameButton, bool, u16, u16)> = Vec::new();
+    for &(key, label, btn, active) in right_pills.iter().rev() {
+        let w = pill_width(key, label);
+        if right_cursor <= min_left_x.saturating_add(w + 1) {
+            continue;
+        }
+        let start_x = right_cursor.saturating_sub(w);
+        placed.push((key, label, btn, active, start_x, w));
+        right_cursor = start_x.saturating_sub(1);
+    }
+    for (key, label, btn, active, px, pw) in placed {
+        let mut pen = Pen::new(buf, Rect::new(px, bar.y, pw, 1));
+        let rect = put_pill(&mut pen, key, label, active, ctx);
+        out.hits.push(rect, HitTarget::FrameButton(btn));
+    }
+
+    let left_limit = right_cursor.saturating_sub(1);
+    let mut pen = Pen::new(
         buf,
-        area,
-        &header,
-        &styles,
-        ctx.hover,
-        &mut out.hits,
-        HitTarget::Tab,
-        HitTarget::FrameButton,
+        Rect::new(
+            bar.x.saturating_add(pad_x),
+            bar.y,
+            left_limit.saturating_sub(bar.x.saturating_add(pad_x)),
+            1,
+        ),
+    );
+    let brand_mark = if ctx.ascii { "*" } else { "◆" };
+    pen.put(brand_mark, ctx.on_surface(ctx.brand(), bar_bg));
+    pen.space(1);
+    pen.put("WorkStack", ctx.on_surface(ctx.brand(), bar_bg));
+    pen.space(2);
+
+    let ws_name = sanitize_terminal_inline(&state.workspace);
+    let ws_chip = format!(" {} ", ctx.truncate(&ws_name, 14));
+    if pen.room() > UnicodeWidthStr::width(ws_chip.as_str()) {
+        pen.put(&ws_chip, ctx.theme.pill_surface(false));
+    }
+    if state.demo && pen.room() >= 7 {
+        pen.space(1);
+        pen.put(" DEMO ", ctx.theme.brand_pill(false));
+    }
+
+    let sidebar_visible = area.width >= SIDEBAR_HIDE_BELOW && !state.zoomed;
+    if sidebar_visible {
+        // Calm breadcrumb — no duplicate navigation tabs while the rail is visible.
+        let crumb = main_title(state, ctx);
+        if pen.room() > 6 {
+            pen.space(2);
+            pen.put(ctx.sep().trim(), ctx.on_surface(ctx.subtle(), bar_bg));
+            pen.space(1);
+            let avail = pen.room();
+            pen.put(
+                &ctx.truncate(&crumb, avail),
+                ctx.on_surface(ctx.secondary(), bar_bg),
+            );
+        }
+    } else {
+        // Narrow or zoomed: compact clickable tabs in the top bar.
+        let avail_for_tabs = pen.room();
+        let labels = tab_labels(state, u16::try_from(avail_for_tabs + 30).unwrap_or(60), "");
+        pen.space(1);
+        for (idx, (view, label)) in ActiveView::ALL.into_iter().zip(labels).enumerate() {
+            let active = view == state.active_view;
+            let text = if active { format!(" {label} ") } else { label };
+            let w = UnicodeWidthStr::width(text.as_str());
+            if pen.room() < w + 1 {
+                break;
+            }
+            let probe = Rect::new(pen.x, pen.y, u16::try_from(w).unwrap_or(0), 1);
+            let hovered = ctx.hovered(probe);
+            let style = if active {
+                ctx.theme.brand_pill(hovered)
+            } else if hovered {
+                ctx.fs.hover_pill
+            } else {
+                ctx.on_surface(ctx.muted(), bar_bg)
+            };
+            let rect = pen.put(&text, style);
+            out.hits.push(rect, HitTarget::Tab(idx));
+            pen.space(1);
+        }
+    }
+
+    Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(2),
     )
 }
 
@@ -543,7 +646,9 @@ fn layout_body(body: Rect, term_width: u16, state: &AppState) -> BodyLayout {
         x = x.saturating_add(width + 1);
         remaining = remaining.saturating_sub(width + 1);
     }
-    if term_width >= INSPECTOR_HIDE_BELOW {
+    let show_inspector = term_width >= INSPECTOR_HIDE_BELOW
+        && (state.inspector_enabled() || state.pane_focus == PaneFocus::Inspector);
+    if show_inspector {
         let max = remaining
             .saturating_sub(MAIN_MIN_WIDTH + 1)
             .max(INSPECTOR_MIN_WIDTH);
@@ -555,7 +660,7 @@ fn layout_body(body: Rect, term_width: u16, state: &AppState) -> BodyLayout {
         layout.main = Rect::new(x, body.y, main_w, body.height);
         layout.inspector_div = Some(x.saturating_add(main_w));
         layout.inspector = Rect::new(x.saturating_add(main_w + 1), body.y, width, body.height);
-    } else if state.pane_focus == PaneFocus::Inspector {
+    } else if term_width < INSPECTOR_HIDE_BELOW && state.pane_focus == PaneFocus::Inspector {
         // Narrow terminal: the focused Inspector takes over the main pane.
         layout.inspector = Rect::new(x, body.y, remaining, body.height);
     } else {
@@ -582,14 +687,27 @@ fn draw_body(buf: &mut Buffer, body: Rect, state: &AppState, ctx: &Ctx<'_>, out:
             out.hits.push(rect, HitTarget::Pane(pane));
         }
     }
+    // Tonal surface fills before painting content: sidebar & inspector sit on a subtle tinted
+    // surface while the main canvas keeps transparent Acrylic inheritance on editorial themes.
+    if layout.sidebar.width > 0 {
+        buf.set_style(layout.sidebar, ctx.theme.surface_sidebar());
+    }
+    if layout.inspector.width > 0 {
+        buf.set_style(layout.inspector, ctx.theme.surface_sidebar());
+    }
     let active_divider = state.divider_drag.active_id();
+    let show_hairlines = !ctx.theme.supports_tonal_surfaces() || ctx.ascii;
     if let Some(x) = layout.sidebar_div {
         let dragging = active_divider == Some(DIVIDER_SIDEBAR);
-        paint_vertical_divider(buf, x, body.y, body.height, dragging, &ctx.fs);
+        if dragging || show_hairlines {
+            paint_vertical_divider(buf, x, body.y, body.height, dragging, &ctx.fs);
+        }
     }
     if let Some(x) = layout.inspector_div {
         let dragging = active_divider == Some(DIVIDER_INSPECTOR);
-        paint_vertical_divider(buf, x, body.y, body.height, dragging, &ctx.fs);
+        if dragging || show_hairlines {
+            paint_vertical_divider(buf, x, body.y, body.height, dragging, &ctx.fs);
+        }
     }
     if layout.sidebar.width > 0 {
         draw_sidebar(buf, layout.sidebar, state, ctx, out);
@@ -602,15 +720,35 @@ fn draw_body(buf: &mut Buffer, body: Rect, state: &AppState, ctx: &Ctx<'_>, out:
     }
 }
 
-/// Renders a quiet section header row and returns the content area below it.
-fn pane_header(buf: &mut Buffer, area: Rect, title: &str, focused: bool, ctx: &Ctx<'_>) -> Rect {
-    render_section_header(buf, row_at(area, 0), title, focused, &ctx.fs);
-    Rect::new(
+/// Renders a quiet borderless header row (no heavy `━───` box rule) and returns the content
+/// area below with a 1-row breathing gap when height allows.
+fn pane_header_v2(
+    buf: &mut Buffer,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    surface_bg: ratatui::style::Color,
+    ctx: &Ctx<'_>,
+) -> (Rect, Rect) {
+    let top_pad: u16 = if area.height >= 12 { 1 } else { 0 };
+    let header_row = row_at(area, top_pad);
+    let title_style = if focused {
+        ctx.on_surface(ctx.brand(), surface_bg)
+    } else {
+        ctx.on_surface(ctx.secondary().add_modifier(Modifier::BOLD), surface_bg)
+    };
+    let mut pen = Pen::new(buf, header_row);
+    pen.put(&ctx.truncate(title, pen.room()), title_style);
+
+    let gap: u16 = if area.height >= 10 { 2 } else { 1 };
+    let y = top_pad.saturating_add(gap);
+    let content = Rect::new(
         area.x,
-        area.y.saturating_add(1),
+        area.y.saturating_add(y),
         area.width,
-        area.height.saturating_sub(1),
-    )
+        area.height.saturating_sub(y),
+    );
+    (header_row, content)
 }
 
 /// The `n`-th row of `area` (zero-height when out of range so writers become no-ops).
@@ -650,8 +788,8 @@ fn paint_rows(
             }
         }
     }
-    let text_x = area.x.saturating_add(1);
-    let text_w = area.width.saturating_sub(2);
+    let text_x = area.x.saturating_add(2);
+    let text_w = area.width.saturating_sub(3);
     for (idx, row) in rows.iter().enumerate().skip(offset).take(viewport) {
         let Ok(dy) = u16::try_from(idx - offset) else {
             break;
@@ -663,9 +801,13 @@ fn paint_rows(
         if let Some(style) = ctx.row_style(selected, spec.focused, hovered) {
             buf.set_style(rect, style);
         }
-        let first_line = idx == 0 || rows.get(idx - 1).is_some_and(|p| p.item != row.item);
-        if selected && first_line {
-            buf.set_stringn(area.x, y, ctx.marker(), 1, ctx.brand());
+        if selected {
+            let bar_style = if spec.focused {
+                ctx.brand()
+            } else {
+                ctx.muted()
+            };
+            buf.set_stringn(area.x, y, ctx.marker(), 1, bar_style);
         }
         buf.set_line(text_x, y, &row.line, text_w);
         if let Some(item) = row.item {
@@ -690,21 +832,69 @@ fn put_right(buf: &mut Buffer, row: Rect, text: &str, style: Style) {
     buf.set_stringn(x, row.y, text, usize::from(w), style);
 }
 
-/// `[key label]` button (solid Emerald hover pill when the pointer is over it).
-fn put_button(pen: &mut Pen<'_>, key: &str, label: &str, ctx: &Ctx<'_>) -> Rect {
+/// Width of a surface pill (` key label ` on tonal terminals, `[key label]` on NO_COLOR/ASCII).
+fn pill_width(key: &str, label: &str) -> u16 {
     let w = UnicodeWidthStr::width(key) + UnicodeWidthStr::width(label) + 3;
-    let probe = Rect::new(pen.x, pen.y, u16::try_from(w).unwrap_or(0), 1);
+    u16::try_from(w).unwrap_or(u16::MAX)
+}
+
+/// Surface pill (` key label ` on tonal surfaces; `[key label]` under ASCII/NO_COLOR).
+fn put_pill(pen: &mut Pen<'_>, key: &str, label: &str, active: bool, ctx: &Ctx<'_>) -> Rect {
+    let w = pill_width(key, label);
+    let probe = Rect::new(pen.x, pen.y, w, 1);
+    let hovered = ctx.hovered(probe);
     let start = pen.x;
-    if ctx.hovered(probe) {
-        pen.put(&format!("[{key} {label}]"), ctx.fs.hover_pill);
-    } else {
+    let brackets = ctx.ascii || !ctx.theme.supports_tonal_surfaces();
+    if active {
+        let style = ctx.theme.brand_pill(hovered);
+        pen.put(&format!(" {key} {label} "), style);
+    } else if hovered {
+        let text = if brackets {
+            format!("[{key} {label}]")
+        } else {
+            format!(" {key} {label} ")
+        };
+        pen.put(&text, ctx.theme.pill_surface(true));
+    } else if brackets {
         pen.put("[", ctx.fs.rule);
         pen.put(key, ctx.fs.keycap);
         pen.put(" ", Style::default());
         pen.put(label, ctx.fs.body);
         pen.put("]", ctx.fs.rule);
+    } else {
+        let bg = ctx.theme.pill_surface(false);
+        pen.put(" ", bg);
+        pen.put(key, ctx.theme.keycap_pill(false));
+        pen.put(" ", bg);
+        pen.put(label, ctx.theme.pill_label(false));
+        pen.put(" ", bg);
     }
     Rect::new(start, pen.y, pen.x.saturating_sub(start), 1)
+}
+
+/// Action button rendered as a surface pill (replaces `[key label]` brackets).
+fn put_button(pen: &mut Pen<'_>, key: &str, label: &str, ctx: &Ctx<'_>) -> Rect {
+    put_pill(pen, key, label, false, ctx)
+}
+
+/// Plain text pill (no keycap) rendered on `surface_elevated` (e.g. app or URL chip).
+fn put_chip(pen: &mut Pen<'_>, text: &str, fg_style: Style, ctx: &Ctx<'_>) -> Rect {
+    let padded = if ctx.ascii || !ctx.theme.supports_tonal_surfaces() {
+        format!("[{text}]")
+    } else {
+        format!(" {text} ")
+    };
+    let w = u16::try_from(UnicodeWidthStr::width(padded.as_str())).unwrap_or(0);
+    let probe = Rect::new(pen.x, pen.y, w, 1);
+    let hovered = ctx.hovered(probe);
+    let style = if hovered {
+        ctx.theme.pill_surface(true)
+    } else if ctx.theme.supports_tonal_surfaces() && !ctx.ascii {
+        fg_style.bg(ctx.theme.elevated_bg())
+    } else {
+        fg_style
+    };
+    pen.put(&padded, style)
 }
 
 /// Plain text that turns into a hover pill under the pointer.
@@ -877,19 +1067,44 @@ const fn view_icon(view: ActiveView, ascii: bool) -> &'static str {
 
 fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
     let focused = state.pane_focus == PaneFocus::Sidebar;
-    let content = pane_header(buf, area, "WORKSTACK", focused, ctx);
-    let bottom = content.bottom();
-    let mut y = content.y;
+    let bg = ctx.theme.sidebar_bg();
+    let bottom = area.bottom();
+    let mut y = area.y.saturating_add(u16::from(area.height >= 12));
+
+    // Quiet uppercase section label (no box-drawing line).
+    if y < bottom {
+        let mut pen = Pen::new(buf, Rect::new(area.x, y, area.width, 1));
+        pen.space(2);
+        let label_style = if focused {
+            ctx.on_surface(ctx.brand(), bg)
+        } else {
+            ctx.on_surface(ctx.subtle().add_modifier(Modifier::BOLD), bg)
+        };
+        pen.put("WORKSPACE", label_style);
+        y += 1;
+    }
+
     let active_tasks = state.board_tasks[0].len() + state.board_tasks[1].len();
-    for (idx, view) in ActiveView::ALL.into_iter().enumerate() {
+    for view in ActiveView::ALL {
         if y >= bottom {
             return;
         }
-        let row = Rect::new(content.x, y, content.width, 1);
+        let row = Rect::new(area.x, y, area.width, 1);
         let active = view == state.active_view;
-        if let Some(style) = ctx.row_style(active && focused, true, ctx.hovered(row)) {
-            buf.set_style(row, style);
+        let hovered = ctx.hovered(row);
+        if active {
+            buf.set_style(row, ctx.fs.selected);
+            buf.set_stringn(row.x, y, ctx.marker(), 1, ctx.brand());
+        } else if hovered {
+            buf.set_style(row, ctx.fs.hover);
         }
+        let row_bg = if active {
+            ctx.theme.tokens().selection_bg
+        } else if hovered {
+            ctx.theme.elevated_bg()
+        } else {
+            bg
+        };
         let count = match view {
             ActiveView::Focus => Some(state.focus.queue.len()),
             ActiveView::Board => Some(active_tasks),
@@ -898,15 +1113,26 @@ fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, o
             ActiveView::Objectives => Some(state.objectives.len()),
         };
         let mut pen = Pen::new(buf, row);
-        pen.space(1);
-        pen.put(&(idx + 1).to_string(), ctx.fs.keycap);
-        pen.space(1);
-        let icon_style = if active { ctx.brand() } else { ctx.muted() };
+        pen.space(2);
+        let icon_style = if active {
+            ctx.on_surface(ctx.brand(), row_bg)
+        } else {
+            ctx.on_surface(ctx.muted(), row_bg)
+        };
         pen.put(view_icon(view, ctx.ascii), icon_style);
         pen.space(1);
-        pen.put(view.label(), if active { ctx.brand() } else { ctx.text() });
+        let name_style = if active {
+            ctx.on_surface(ctx.brand(), row_bg)
+        } else {
+            ctx.on_surface(ctx.text(), row_bg)
+        };
+        pen.put(view.label(), name_style);
         if let Some(n) = count {
-            let style = if active { ctx.brand() } else { ctx.muted() };
+            let style = if active {
+                ctx.on_surface(ctx.brand(), row_bg)
+            } else {
+                ctx.on_surface(ctx.muted(), row_bg)
+            };
             put_right(buf, row, &n.to_string(), style);
         }
         out.hits.push(row, HitTarget::RailView(view));
@@ -917,64 +1143,84 @@ fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, o
     if y >= bottom {
         return;
     }
-    render_section_header(
-        buf,
-        Rect::new(content.x, y, content.width, 1),
-        "APPS",
-        false,
-        &ctx.fs,
-    );
+    {
+        let mut pen = Pen::new(buf, Rect::new(area.x, y, area.width, 1));
+        pen.space(2);
+        pen.put(
+            "APPS",
+            ctx.on_surface(ctx.subtle().add_modifier(Modifier::BOLD), bg),
+        );
+    }
     y += 1;
     if state.plugin_rows.is_empty() && y < bottom {
-        let width = usize::from(content.width.saturating_sub(1));
-        buf.set_stringn(content.x + 1, y, "No apps on PATH yet", width, ctx.subtle());
+        let width = usize::from(area.width.saturating_sub(2));
+        buf.set_stringn(
+            area.x + 2,
+            y,
+            "No apps on PATH",
+            width,
+            ctx.on_surface(ctx.subtle(), bg),
+        );
         y += 1;
     }
     for (idx, app) in state.plugin_rows.iter().enumerate() {
-        if y.saturating_add(1) >= bottom {
+        if y.saturating_add(2) >= bottom {
             break;
         }
-        let row = Rect::new(content.x, y, content.width, 1);
+        let row = Rect::new(area.x, y, area.width, 1);
         let filtered = state.active_view == ActiveView::Inbox
             && state.inbox_filter.as_deref() == Some(app.id.as_str());
-        if let Some(style) = ctx.row_style(filtered && focused, true, ctx.hovered(row)) {
-            buf.set_style(row, style);
+        let hovered = ctx.hovered(row);
+        if filtered {
+            buf.set_style(row, ctx.fs.selected);
+            buf.set_stringn(row.x, y, ctx.marker(), 1, ctx.brand());
+        } else if hovered {
+            buf.set_style(row, ctx.fs.hover);
         }
-        let slot = if idx < 4 {
-            (idx + 6).to_string()
-        } else if ctx.ascii {
-            ".".to_string()
+        let row_bg = if filtered {
+            ctx.theme.tokens().selection_bg
+        } else if hovered {
+            ctx.theme.elevated_bg()
         } else {
-            "·".to_string()
+            bg
         };
+        let (dot, dot_style) = ctx.app_dot(&app.id);
         let name_style = if filtered {
-            ctx.brand()
+            ctx.on_surface(ctx.brand(), row_bg)
         } else if app.installed {
-            ctx.text()
+            ctx.on_surface(ctx.text(), row_bg)
         } else {
-            ctx.subtle()
+            ctx.on_surface(ctx.subtle(), row_bg)
         };
         let mut pen = Pen::new(buf, row);
+        pen.space(2);
+        pen.put(&dot, ctx.on_surface(dot_style, row_bg));
         pen.space(1);
-        pen.put(&slot, ctx.fs.keycap);
-        pen.space(1);
-        pen.put(&clean(&app.glyph(ctx.ascii)), ctx.text());
-        pen.space(1);
-        pen.put(&clean(&app.name), name_style);
+        let name_budget = pen.room().saturating_sub(4);
+        pen.put(&ctx.truncate(&clean(&app.name), name_budget), name_style);
         if app.unread > 0 {
-            put_right(buf, row, &app.unread.to_string(), ctx.brand());
+            put_right(
+                buf,
+                row,
+                &app.unread.to_string(),
+                ctx.on_surface(ctx.brand(), row_bg),
+            );
         }
         out.hits.push(row, HitTarget::RailApp(idx));
         y += 1;
     }
+    y = y.saturating_add(1);
     if y < bottom {
-        let mut pen = Pen::new(buf, Rect::new(content.x, y, content.width, 1));
-        pen.space(1);
+        let mut pen = Pen::new(buf, Rect::new(area.x, y, area.width, 1));
+        pen.space(2);
         let rect = if state.plugin_pull_in_flight {
             let spinner = ctx.icons.spinner_frame(state.spinner_frame);
-            pen.put(&format!("{spinner} Pulling…"), ctx.brand())
+            pen.put(
+                &format!("{spinner} Pulling…"),
+                ctx.on_surface(ctx.brand(), bg),
+            )
         } else {
-            put_button(&mut pen, "R", "Pull", ctx)
+            put_pill(&mut pen, "R", "Pull", false, ctx)
         };
         out.hits.push(rect, HitTarget::PullApps);
     }
@@ -998,7 +1244,68 @@ fn main_title(state: &AppState, ctx: &Ctx<'_>) -> String {
 
 fn draw_main(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
     let focused = state.pane_focus == PaneFocus::Main;
-    let content = pane_header(buf, area, &main_title(state, ctx), focused, ctx);
+    // Generous 2-cell horizontal breathing padding on normal/wide terminals.
+    let pad_x: u16 = if area.width >= 44 && state.active_view != ActiveView::Board {
+        2
+    } else {
+        1
+    };
+    let padded = Rect::new(
+        area.x.saturating_add(pad_x),
+        area.y,
+        area.width.saturating_sub(pad_x.saturating_mul(2)),
+        area.height,
+    );
+    let canvas_bg = ctx.theme.tokens().bg_canvas;
+    let (header_row, content) = pane_header_v2(
+        buf,
+        padded,
+        &main_title(state, ctx),
+        focused,
+        canvas_bg,
+        ctx,
+    );
+    // Right-aligned live meta right on the main header row (clean breathing layout).
+    match state.active_view {
+        ActiveView::Focus => {
+            let clock = if ctx.ascii { "@" } else { "◷" };
+            let meta = match state.focus.today_checkin.as_deref() {
+                Some(time) => format!(
+                    "{clock} {}{}{} done today",
+                    clean(time),
+                    ctx.sep(),
+                    state.focus.completed_today
+                ),
+                None => format!(
+                    "{clock} No check-in (C){}{} done",
+                    ctx.sep(),
+                    state.focus.completed_today
+                ),
+            };
+            let style = if state.focus.today_checkin.is_some() {
+                ctx.muted()
+            } else {
+                ctx.warning()
+            };
+            put_right(buf, header_row, &meta, style);
+        }
+        ActiveView::Board if buf.area.width >= INSPECTOR_HIDE_BELOW && !state.zoomed => {
+            let label = if state.inspector_enabled() {
+                "Hide"
+            } else {
+                "Inspector"
+            };
+            let pw = pill_width("i", label);
+            if header_row.width > pw + 12 {
+                let px = header_row.right().saturating_sub(pw);
+                let mut pen = Pen::new(buf, Rect::new(px, header_row.y, pw, 1));
+                let rect = put_pill(&mut pen, "i", label, state.inspector_enabled(), ctx);
+                out.hits
+                    .push(rect, HitTarget::FrameButton(FrameButton::Inspector));
+            }
+        }
+        _ => {}
+    }
     out.rects.main_list = content;
     if content.height == 0 || content.width < 6 {
         return;
@@ -1013,33 +1320,9 @@ fn draw_main(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out:
 }
 
 fn draw_focus(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
-    let width = usize::from(area.width.saturating_sub(2));
+    let width = usize::from(area.width.saturating_sub(3));
     let today_str = fmt_day(today());
-    let clock = if ctx.ascii { "@" } else { "◷" };
     let mut rows = Vec::new();
-    let mut status = Vec::new();
-    match state.focus.today_checkin.as_deref() {
-        Some(time) => {
-            status.push(Span::styled(clock, ctx.success()));
-            status.push(Span::styled(
-                format!(" Checked in {}", clean(time)),
-                ctx.secondary(),
-            ));
-        }
-        None => {
-            status.push(Span::styled(clock, ctx.warning()));
-            status.push(Span::styled(
-                ctx.chrome(" No check-in yet · C"),
-                ctx.warning(),
-            ));
-        }
-    }
-    status.push(Span::styled(
-        format!("{}{} done today", ctx.sep(), state.focus.completed_today),
-        ctx.muted(),
-    ));
-    rows.push(Row::plain(status));
-    rows.push(Row::blank());
 
     let queued = state.focus.queue.len();
     for (idx, item) in state.focus.queue.iter().enumerate() {
@@ -1086,23 +1369,46 @@ fn push_focus_item(
     today: &str,
 ) {
     let task = &item.task;
-    let mut meta: Vec<Span<'static>> = Vec::new();
+    // Right-aligned priority + due badge so the task title uses the full width without
+    // premature truncation.
+    let mut right: Vec<Span<'static>> = vec![Span::styled(
+        task.priority.as_str(),
+        ctx.theme.priority_style(task.priority),
+    )];
     if let Some(span) = due_span(task.due.as_deref(), today, ctx) {
-        meta.push(Span::styled(ctx.sep(), ctx.subtle()));
-        meta.push(span);
+        right.push(Span::styled(ctx.sep(), ctx.subtle()));
+        right.push(span);
     }
-    if let Some(m) = task.estimate_minutes.filter(|m| *m > 0) {
-        meta.push(Span::styled(ctx.sep(), ctx.subtle()));
-        meta.push(Span::styled(format!("~{}", format_minutes(m)), ctx.muted()));
-    }
-    if item.subtask_total > 0 {
-        meta.push(Span::styled(ctx.sep(), ctx.subtle()));
-        let steps = format!("{}/{}", item.subtask_done, item.subtask_total);
-        meta.push(Span::styled(steps, ctx.muted()));
-    }
-    rows.push(Row::item(idx, task_spans(task, ctx, width, meta)));
+    let glyph = status_glyph(task.status, ctx.ascii);
+    let glyph_w = UnicodeWidthStr::width(glyph) + 2;
+    let right_w = spans_width(&right);
+    let title_budget = if width > glyph_w + right_w + 10 {
+        width - glyph_w - right_w - 2
+    } else {
+        width.saturating_sub(glyph_w).max(6)
+    };
+    let title = ctx.truncate(&sanitize_terminal_inline(&task.title), title_budget);
+    let title_style = match task.status {
+        TaskStatus::Open => ctx.text(),
+        TaskStatus::Started => ctx.bold(),
+        TaskStatus::Done | TaskStatus::Dropped => ctx.theme.task_status_style(task.status),
+    };
+    let left = vec![
+        Span::styled(glyph, ctx.theme.task_status_style(task.status)),
+        Span::raw(" "),
+        Span::styled(title, title_style),
+    ];
+    rows.push(Row {
+        item: Some(idx),
+        line: with_right(left, right, width),
+    });
 
-    let mut second = vec![Span::raw("  ")];
+    // Calm secondary line: ID · reason/blocker · estimate · steps · goals.
+    let mut second = vec![
+        Span::raw("  "),
+        Span::styled(task.id.clone(), ctx.subtle()),
+        Span::styled(ctx.sep(), ctx.subtle()),
+    ];
     if item.is_blocked && !item.open_blockers.is_empty() {
         let text = format!(
             "{} waits on {}",
@@ -1112,6 +1418,20 @@ fn push_focus_item(
         second.push(Span::styled(text, ctx.warning()));
     } else {
         second.push(Span::styled(ctx.chrome(&clean(&item.reason)), ctx.muted()));
+    }
+    if let Some(m) = task.estimate_minutes.filter(|m| *m > 0) {
+        second.push(Span::styled(ctx.sep(), ctx.subtle()));
+        second.push(Span::styled(
+            format!("~{}", format_minutes(m)),
+            ctx.subtle(),
+        ));
+    }
+    if item.subtask_total > 0 {
+        second.push(Span::styled(ctx.sep(), ctx.subtle()));
+        second.push(Span::styled(
+            format!("{}/{}", item.subtask_done, item.subtask_total),
+            ctx.subtle(),
+        ));
     }
     if !item.objective_ids.is_empty() {
         let goals = format!("{}^{}", ctx.sep(), item.objective_ids.join(" ^"));
@@ -1146,7 +1466,7 @@ fn draw_board(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         let rect = Rect::new(x, area.y, width, area.height);
         out.rects.board_cols[col] = rect;
         out.hits.push(rect, HitTarget::BoardColumn(col));
-        if col > 0 {
+        if col > 0 && (!ctx.theme.supports_tonal_surfaces() || ctx.ascii) {
             paint_vertical_divider(
                 buf,
                 x.saturating_sub(1),
@@ -1235,16 +1555,16 @@ fn draw_board(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
 }
 
 fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
-    // Chips: All + one per app with untriaged items.
+    // Filter chips: All + one per app with untriaged items (monochrome dot + name, no OS emoji).
     let mut chips: Vec<(Option<String>, String)> =
         vec![(None, format!("All {}", state.total_inbox_count()))];
     for id in state.inbox_chip_ids() {
-        let (glyph, name) = state.plugin_label(&id);
+        let (_, name) = state.plugin_label(&id);
+        let (dot, _) = ctx.app_dot(&id);
         let n = state.inbox_counts.get(&id).copied().unwrap_or(0);
-        chips.push((Some(id), clean(&format!("{glyph} {name} {n}"))));
+        chips.push((Some(id), clean(&format!("{dot} {name} {n}"))));
     }
     let mut pen = Pen::new(buf, row_at(area, 0));
-    pen.space(1);
     for (i, (id, label)) in chips.iter().enumerate() {
         let text = format!(" {label} ");
         let w = UnicodeWidthStr::width(text.as_str());
@@ -1255,26 +1575,23 @@ fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         let hovered = ctx.hovered(probe);
         let style = if state.inbox_filter == *id {
             ctx.theme.brand_pill(hovered)
-        } else if hovered {
-            ctx.fs.hover_pill
         } else {
-            ctx.muted()
+            ctx.theme.pill_surface(hovered)
         };
         let rect = pen.put(&text, style);
         out.hits.push(rect, HitTarget::InboxChip(i));
         pen.space(1);
     }
 
-    // Clickable triage hints.
+    // Quiet inline triage bar below chips.
     let mut pen = Pen::new(buf, row_at(area, 1));
-    pen.space(1);
     for (idx, (key, label, id)) in INBOX_HINTS.iter().enumerate() {
         let w = UnicodeWidthStr::width(*key) + UnicodeWidthStr::width(*label) + 4;
         if pen.room() < w {
             break;
         }
         if idx > 0 {
-            pen.put(ctx.sep(), ctx.fs.rule);
+            pen.put("  ", Style::default());
         }
         let start = pen.x;
         pen.put(key, ctx.fs.keycap);
@@ -1288,31 +1605,30 @@ fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
 
     let list = Rect::new(
         area.x,
-        area.y.saturating_add(2),
+        area.y.saturating_add(3),
         area.width,
-        area.height.saturating_sub(2),
+        area.height.saturating_sub(3),
     );
-    let width = usize::from(list.width.saturating_sub(2));
+    let width = usize::from(list.width.saturating_sub(3));
     let mut rows = Vec::with_capacity(state.inbox.len() * 2);
     for (idx, item) in state.inbox.iter().enumerate() {
-        let (glyph, name) = state.plugin_label(&item.plugin_id);
-        let glyph = clean(&glyph);
-        let budget = width.saturating_sub(UnicodeWidthStr::width(glyph.as_str()) + 1);
+        let (_, name) = state.plugin_label(&item.plugin_id);
+        let (dot, dot_style) = ctx.app_dot(&item.plugin_id);
+        let app_tag = clean(&name);
+        let right = vec![Span::styled(app_tag.clone(), ctx.subtle())];
+        let dot_w = UnicodeWidthStr::width(dot.as_str()) + 2;
+        let budget = width.saturating_sub(dot_w + app_tag.width() + 2).max(8);
         let title = ctx.truncate(&sanitize_terminal_inline(&item.title), budget);
-        rows.push(Row::item(
-            idx,
-            vec![
-                Span::raw(glyph),
-                Span::raw(" "),
-                Span::styled(title, ctx.text()),
-            ],
-        ));
-        let mut second = vec![
-            Span::raw("   "),
-            Span::styled(item.id.clone(), ctx.muted()),
-            Span::styled(ctx.sep(), ctx.subtle()),
-            Span::styled(clean(&name), ctx.subtle()),
+        let left = vec![
+            Span::styled(dot, dot_style),
+            Span::raw(" "),
+            Span::styled(title, ctx.text()),
         ];
+        rows.push(Row {
+            item: Some(idx),
+            line: with_right(left, right, width),
+        });
+        let mut second = vec![Span::raw("  "), Span::styled(item.id.clone(), ctx.subtle())];
         let summary = clean(&item.summary);
         if !summary.trim().is_empty() {
             second.push(Span::styled(ctx.sep(), ctx.subtle()));
@@ -1526,7 +1842,7 @@ fn review_rows(state: &AppState, ctx: &Ctx<'_>) -> Vec<Row> {
 }
 
 fn draw_objectives(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
-    let width = usize::from(area.width.saturating_sub(2));
+    let width = usize::from(area.width.saturating_sub(3));
     let show_bar = width >= 44;
     let mut rows: Vec<Row> = state
         .obj_rows
@@ -1565,18 +1881,23 @@ fn draw_objectives(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>
     out.obj_offset = offset;
     out.rects.main_scrollbar = geom;
 
-    // Inline KR −5% / +5% buttons (registered after rows so they win the hit test).
-    let text_w = area.width.saturating_sub(2);
+    // Inline KR −5% / +5% pills (registered after rows so they win the hit test).
+    let text_w = area.width.saturating_sub(3);
     if text_w < 24 {
         return;
     }
-    let bx = area.x.saturating_add(1).saturating_add(text_w - 7);
+    let bx = area.x.saturating_add(2).saturating_add(text_w - 7);
     let visible = state
         .obj_rows
         .iter()
         .enumerate()
         .skip(offset)
         .take(usize::from(area.height));
+    let (minus, plus) = if ctx.ascii || !ctx.theme.supports_tonal_surfaces() {
+        ("[-]", "[+]")
+    } else {
+        (" − ", " + ")
+    };
     for (idx, row) in visible {
         if !matches!(row, ObjTreeRow::KeyResult { .. }) {
             continue;
@@ -1585,13 +1906,9 @@ fn draw_objectives(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>
             break;
         };
         let y = area.y.saturating_add(dy);
-        for (dx, label, delta) in [(0u16, "[-]", -5i16), (4, "[+]", 5)] {
+        for (dx, label, delta) in [(0u16, minus, -5i16), (4, plus, 5)] {
             let rect = Rect::new(bx.saturating_add(dx), y, 3, 1);
-            let style = if ctx.hovered(rect) {
-                ctx.fs.hover_pill
-            } else {
-                ctx.muted()
-            };
+            let style = ctx.theme.pill_surface(ctx.hovered(rect));
             buf.set_stringn(rect.x, y, label, 3, style);
             out.hits.push(rect, HitTarget::KrAdjust { row: idx, delta });
         }
@@ -1700,17 +2017,27 @@ fn obj_row_line(
 
 fn draw_inspector(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
     let focused = state.pane_focus == PaneFocus::Inspector;
+    let bg = ctx.theme.sidebar_bg();
+    let pad_x: u16 = if area.width >= 26 { 2 } else { 1 };
+    let padded = Rect::new(
+        area.x.saturating_add(pad_x),
+        area.y,
+        area.width.saturating_sub(pad_x.saturating_mul(2)),
+        area.height,
+    );
     let title = match &state.selected_task_detail {
         Some(detail) => format!("Inspector{}{}", ctx.sep(), detail.task.id),
         None => "Inspector".to_string(),
     };
-    let content = pane_header(buf, area, &title, focused, ctx);
-    let inner = Rect::new(
-        content.x.saturating_add(1),
-        content.y,
-        content.width.saturating_sub(1),
-        content.height,
-    );
+    let (header_row, inner) = pane_header_v2(buf, padded, &title, focused, bg, ctx);
+    let hide_w = pill_width("i", "Hide");
+    if header_row.width > hide_w + 12 {
+        let hx = header_row.right().saturating_sub(hide_w);
+        let mut pen = Pen::new(buf, Rect::new(hx, header_row.y, hide_w, 1));
+        let rect = put_pill(&mut pen, "i", "Hide", false, ctx);
+        out.hits
+            .push(rect, HitTarget::FrameButton(FrameButton::Inspector));
+    }
     if inner.width < 8 || inner.height < 2 {
         return;
     }
@@ -1788,22 +2115,29 @@ fn draw_task_detail(
     if (task.source_plugin.is_some() || task.source_url.is_some()) && y < bottom {
         let mut pen = Pen::new(buf, Rect::new(inner.x, y, inner.width, 1));
         let enter = if ctx.ascii { "Enter" } else { "⏎" };
-        let read_rect = put_button(&mut pen, enter, "Read", ctx);
+        let read_rect = put_pill(&mut pen, enter, "Read", true, ctx);
         out.hits.push(read_rect, HitTarget::InspectorSource);
         // Only registered apps get an Open App target (never `manual`).
         if let Some(pid) = state.app_plugin_id(task.source_plugin.as_deref()) {
-            let (glyph, name) = state.plugin_label(&pid);
-            let label = clean(&format!("{glyph} {name}"));
-            if pen.room() > UnicodeWidthStr::width(label.as_str()) + 4 {
+            let (_, name) = state.plugin_label(&pid);
+            let (dot, _) = ctx.app_dot(&pid);
+            let label = clean(&format!("{dot} {name}"));
+            if pen.room() > UnicodeWidthStr::width(label.as_str()) + 3 {
                 pen.space(1);
-                let rect = hover_text(&mut pen, &format!("[{label}]"), ctx.secondary(), ctx);
+                let rect = put_chip(&mut pen, &label, ctx.secondary(), ctx);
                 out.hits.push(rect, HitTarget::InspectorOpenApp);
             }
         }
         if let Some(url) = task.source_url.as_deref() {
             if pen.room() >= 6 {
                 pen.space(1);
-                let rect = hover_text(&mut pen, "[URL]", ctx.theme.tokens().link_style(true), ctx);
+                let url_label = if ctx.ascii { "URL" } else { "↗ URL" };
+                let rect = put_chip(
+                    &mut pen,
+                    url_label,
+                    ctx.theme.tokens().link_style(false),
+                    ctx,
+                );
                 out.hits.push(rect, HitTarget::InspectorOpenUrl);
                 out.links.add(rect, url);
             }
@@ -1812,6 +2146,9 @@ fn draw_task_detail(
     }
     if y >= bottom {
         return;
+    }
+    if y + 4 < bottom {
+        y += 1;
     }
 
     let done = detail.subtasks.iter().filter(|s| s.done).count();
@@ -1823,28 +2160,42 @@ fn draw_task_detail(
         ),
         (InspectorTab::Log, format!("Log {}", detail.worklogs.len())),
     ];
+    let bg = ctx.theme.sidebar_bg();
     let mut pen = Pen::new(buf, Rect::new(inner.x, y, inner.width, 1));
+    let mut active_span: Option<(u16, u16)> = None;
     for (tab, label) in tabs {
         let active = tab == state.inspector_tab;
-        let text = if active {
-            format!(" {label} ")
-        } else {
-            format!("[{label}]")
-        };
-        let w = u16::try_from(UnicodeWidthStr::width(text.as_str())).unwrap_or(0);
+        let w = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(0);
         let hovered = ctx.hovered(Rect::new(pen.x, pen.y, w, 1));
         let style = if active {
-            ctx.theme.brand_pill(hovered)
+            ctx.on_surface(ctx.brand(), bg)
         } else if hovered {
-            ctx.fs.hover_pill
+            ctx.on_surface(ctx.text(), bg)
         } else {
-            ctx.muted()
+            ctx.on_surface(ctx.muted(), bg)
         };
-        let rect = pen.put(&text, style);
+        let rect = pen.put(&label, style);
+        if active {
+            active_span = Some((rect.x, rect.width));
+        }
         out.hits.push(rect, HitTarget::InspectorTab(tab));
-        pen.space(1);
+        pen.space(2);
     }
     y += 1;
+    // Crisp underline beneath the active Inspector tab.
+    if y < bottom {
+        if let Some((ux, uw)) = active_span {
+            let line = if ctx.ascii { "-" } else { "─" }.repeat(usize::from(uw));
+            buf.set_stringn(
+                ux,
+                y,
+                &line,
+                usize::from(uw),
+                ctx.on_surface(ctx.brand(), bg),
+            );
+        }
+        y += 1;
+    }
 
     let body = Rect::new(inner.x, y, inner.width, bottom.saturating_sub(y));
     out.rects.inspector_body = body;
@@ -1986,9 +2337,12 @@ fn draw_context_detail(
                     }
                 }
                 if y < bottom {
-                    let (glyph, name) = state.plugin_label(&item.plugin_id);
+                    let (_, name) = state.plugin_label(&item.plugin_id);
+                    let (dot, dot_style) = ctx.app_dot(&item.plugin_id);
                     let mut pen = Pen::new(buf, Rect::new(inner.x, y, inner.width, 1));
-                    pen.put(&clean(&format!("{glyph} {name}")), ctx.secondary());
+                    pen.put(&dot, dot_style);
+                    pen.space(1);
+                    pen.put(&clean(&name), ctx.secondary());
                     pen.put(ctx.sep(), ctx.subtle());
                     pen.put(&item.id, ctx.muted());
                     pen.put(ctx.sep(), ctx.subtle());
@@ -2001,17 +2355,17 @@ fn draw_context_detail(
                 if y < bottom {
                     let mut pen = Pen::new(buf, Rect::new(inner.x, y, inner.width, 1));
                     let enter = if ctx.ascii { "Enter" } else { "⏎" };
-                    let read_rect = put_button(&mut pen, enter, "Read", ctx);
+                    let read_rect = put_pill(&mut pen, enter, "Read", true, ctx);
                     out.hits.push(read_rect, HitTarget::InspectorSource);
                     if state.plugins.get(&item.plugin_id).is_some() && pen.room() >= 7 {
                         pen.space(1);
-                        let app_rect = put_button(&mut pen, "o", "App", ctx);
+                        let app_rect = put_pill(&mut pen, "o", "App", false, ctx);
                         out.hits.push(app_rect, HitTarget::InspectorOpenApp);
                     }
                     if let Some(url) = item.source_url.as_deref() {
                         if pen.room() >= 7 {
                             pen.space(1);
-                            let url_rect = put_button(&mut pen, "O", "URL", ctx);
+                            let url_rect = put_pill(&mut pen, "O", "URL", false, ctx);
                             out.hits.push(url_rect, HitTarget::InspectorOpenUrl);
                             out.links.add(url_rect, url);
                         }
@@ -2241,6 +2595,7 @@ fn context_hints(state: &AppState) -> Option<&'static [HintItem<'static>]> {
         Some(ModalState::WorkspacePicker { .. }) => Some(WORKSPACE_HINTS),
         Some(ModalState::ThemePicker { .. }) => Some(THEME_HINTS),
         Some(ModalState::Help { .. }) => Some(HELP_HINTS),
+        Some(ModalState::CommandPalette { .. }) => Some(PALETTE_HINTS),
         Some(ModalState::Reader(_)) => Some(READER_HINTS),
         Some(ModalState::ConfirmDelete { .. }) => Some(CONFIRM_HINTS),
         None if state.detail_editing => Some(EDIT_HINTS),
@@ -2249,74 +2604,124 @@ fn context_hints(state: &AppState) -> Option<&'static [HintItem<'static>]> {
     }
 }
 
-/// Left status (pull spinner, editing, undo depth) and right responsive keycap hints, both
-/// embedded in the frame's bottom border.
+/// Flat borderless 1-row bottom status bar on `surface_bar`: core contextual keycap pills on
+/// the left (max 5 — progressive disclosure instead of an 8-key wall) and quick palette/help
+/// pills on the right.
 fn draw_status_line(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
     if area.height < 3 || area.width < 24 {
         return;
     }
     let y = area.bottom() - 1;
-    let mut pen = Pen::new(buf, Rect::new(area.x + 2, y, area.width - 4, 1));
+    let bar = Rect::new(area.x, y, area.width, 1);
+    let bar_bg = ctx.theme.bar_bg();
+    buf.set_style(bar, ctx.theme.surface_bar());
+
+    let pad_x: u16 = if area.width >= 60 { 2 } else { 1 };
+
+    // Right-aligned persistent pills (Inspector toggle + Command Palette).
+    let mut right_cursor = bar.right().saturating_sub(pad_x);
+    let mut right_items: Vec<(&str, &str, FrameButton, bool)> = Vec::new();
+    if state.modal.is_none() && area.width >= INSPECTOR_HIDE_BELOW {
+        right_items.push((
+            "i",
+            "Inspector",
+            FrameButton::Inspector,
+            state.inspector_enabled(),
+        ));
+    }
+    if state.modal.is_none() {
+        right_items.push(("Ctrl+K", "Palette", FrameButton::Palette, false));
+    }
+    let min_left_reserve = bar.x.saturating_add(pad_x).saturating_add(24);
+    for &(key, label, btn, active) in right_items.iter().rev() {
+        let w = pill_width(key, label);
+        if right_cursor <= min_left_reserve.saturating_add(w + 1) {
+            continue;
+        }
+        let sx = right_cursor.saturating_sub(w);
+        let mut pen = Pen::new(buf, Rect::new(sx, y, w, 1));
+        let rect = put_pill(&mut pen, key, label, active, ctx);
+        out.hits.push(rect, HitTarget::FrameButton(btn));
+        right_cursor = sx.saturating_sub(1);
+    }
+
+    let mut pen = Pen::new(
+        buf,
+        Rect::new(
+            bar.x.saturating_add(pad_x),
+            y,
+            right_cursor.saturating_sub(bar.x.saturating_add(pad_x + 1)),
+            1,
+        ),
+    );
     if state.plugin_pull_in_flight {
         let spinner = ctx.icons.spinner_frame(state.spinner_frame);
-        pen.put(&format!(" {spinner} Pulling apps… "), ctx.brand());
+        pen.put(
+            &format!("{spinner} Pulling…"),
+            ctx.on_surface(ctx.brand(), bar_bg),
+        );
+        pen.space(2);
     }
     if state.detail_editing {
         pen.put(" EDITING ", ctx.theme.brand_pill(false));
-        pen.space(1);
+        pen.space(2);
     }
     if !state.undo_stack.is_empty() {
         let undo = if ctx.ascii { "undo" } else { "↶" };
-        pen.put(&format!(" {undo} {} ", state.undo_stack.len()), ctx.muted());
+        pen.put(
+            &format!("{undo} {}", state.undo_stack.len()),
+            ctx.on_surface(ctx.muted(), bar_bg),
+        );
+        pen.space(2);
     }
-    let left_end = pen.x;
-    let right_edge = area.right().saturating_sub(2);
-    let max_width = right_edge.saturating_sub(left_end.saturating_add(2));
 
-    let items = hint_actions(state.scope(), ctx.ascii);
-    let labels: Vec<String> = items
-        .iter()
-        .map(|(_, label, _)| ctx.chrome(label))
-        .collect();
-    let full: Vec<HintItem<'_>> = items
-        .iter()
-        .zip(&labels)
-        .map(|((key, _, id), label)| (key.as_str(), label.as_str(), Some(*id)))
-        .collect();
-    // ASCII mode spells the arrow hints as `j/k`.
-    let fixed: Option<Vec<HintItem<'_>>> = context_hints(state).map(|fixed| {
-        fixed
-            .iter()
-            .map(|&(key, label, id)| {
-                let key = if ctx.ascii && key == "↑↓" {
-                    "j/k"
-                } else {
-                    key
-                };
-                (key, label, id)
-            })
-            .collect()
-    });
-    let sets: Vec<&[HintItem<'_>]> = match fixed.as_deref() {
-        Some(fixed) => vec![fixed, &fixed[..fixed.len().min(2)]],
-        None => [full.len(), 8, 6, 4, 2]
-            .into_iter()
-            .map(|n| &full[..n.min(full.len())])
-            .collect(),
-    };
-    let _ = render_responsive_keycap_hints_clickable(
-        buf,
-        right_edge,
-        y,
-        max_width,
-        &sets,
-        ctx.fs.keycap,
-        ctx.fs.muted,
-        ctx.fs.rule,
-        ctx.ascii,
-        &mut out.hits,
-        HitTarget::Hint,
-    );
+    let key_style = ctx.on_surface(ctx.fs.keycap, bar_bg);
+    let lbl_style = ctx.on_surface(ctx.muted(), bar_bg);
+
+    if let Some(fixed) = context_hints(state) {
+        for &(raw_key, label, action) in fixed {
+            let key = if ctx.ascii && raw_key == "↑↓" {
+                "j/k"
+            } else {
+                raw_key
+            };
+            let need = UnicodeWidthStr::width(key) + UnicodeWidthStr::width(label) + 4;
+            if pen.room() < need {
+                break;
+            }
+            let start = pen.x;
+            pen.put(key, key_style);
+            pen.space(1);
+            pen.put(label, lbl_style);
+            if let Some(id) = action {
+                out.hits.push(
+                    Rect::new(start, y, pen.x.saturating_sub(start), 1),
+                    HitTarget::Hint(id),
+                );
+            }
+            pen.space(2);
+        }
+    } else {
+        // Progressive disclosure: show the 5 highest-priority contextual actions cleanly.
+        let items = hint_actions(state.scope(), ctx.ascii);
+        for (key, raw_label, id) in items.into_iter().take(5) {
+            let label = ctx.chrome(raw_label);
+            let need =
+                UnicodeWidthStr::width(key.as_str()) + UnicodeWidthStr::width(label.as_str()) + 4;
+            if pen.room() < need {
+                break;
+            }
+            let start = pen.x;
+            pen.put(&key, key_style);
+            pen.space(1);
+            pen.put(&label, lbl_style);
+            out.hits.push(
+                Rect::new(start, y, pen.x.saturating_sub(start), 1),
+                HitTarget::Hint(id),
+            );
+            pen.space(2);
+        }
+    }
 }
 
 fn draw_toast(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>) {
@@ -2356,7 +2761,23 @@ fn draw_toast(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>) {
 
 // ───────────────────────────── Modals ─────────────────────────────
 
-/// Clears a centered box, draws a rounded titled frame, and returns `(outer, padded inner)`.
+/// Softens every underlying cell when a modal floats above so the dialog gains real Z-depth
+/// (OpenCode / Linear style backdrop scrim). No-op under `NO_COLOR` / 16-color terminals.
+fn apply_backdrop_scrim(buf: &mut Buffer, area: Rect, theme: &Theme) {
+    let Some((fg, bg)) = theme.scrim_colors() else {
+        return;
+    };
+    let area = area.intersection(buf.area);
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.set_fg(fg).set_bg(bg);
+        }
+    }
+}
+
+/// Clears a centered floating card (`bg_elevated`, borderless on tonal terminals, crisp hairline
+/// fallback on `NO_COLOR`/16-color/ASCII) and returns `(outer, padded inner)`.
 fn modal_box(
     buf: &mut Buffer,
     area: Rect,
@@ -2370,32 +2791,65 @@ fn modal_box(
         return (rect, Rect::ZERO);
     }
     clear_box_area(buf, rect);
-    buf.set_style(rect, ctx.theme.tokens().elevated_style());
-    let tabs: &[FrameTab] = &[];
-    let hints: &[FrameHint<FrameButton>] = &[];
-    let header = FrameHeader {
-        title_prefix: title,
-        mode_badge: None,
-        tabs,
-        hints,
-    };
-    let mut styles = ctx.fs;
-    styles.title = ctx.brand();
-    let inner = draw_rounded_frame(
-        buf,
-        rect,
-        &header,
-        &styles,
-        ctx.hover,
-        hits,
-        HitTarget::Tab,
-        HitTarget::FrameButton,
+    buf.set_style(rect, ctx.theme.surface_elevated());
+
+    if !ctx.theme.supports_tonal_surfaces() || ctx.ascii {
+        let tabs: &[FrameTab] = &[];
+        let hints: &[FrameHint<FrameButton>] = &[];
+        let header = FrameHeader {
+            title_prefix: title,
+            mode_badge: None,
+            tabs,
+            hints,
+        };
+        let mut styles = ctx.fs;
+        styles.title = ctx.brand();
+        let inner = draw_rounded_frame(
+            buf,
+            rect,
+            &header,
+            &styles,
+            ctx.hover,
+            hits,
+            HitTarget::Tab,
+            HitTarget::FrameButton,
+        );
+        let padded = Rect::new(
+            inner.x.saturating_add(1),
+            inner.y,
+            inner.width.saturating_sub(2),
+            inner.height,
+        );
+        return (rect, padded);
+    }
+
+    // Modern borderless elevated dialog card: top title row with left brand bar + Esc badge,
+    // 2-cell horizontal padding, 1-cell bottom margin.
+    let bg = ctx.theme.elevated_bg();
+    let header_row = Rect::new(rect.x, rect.y, rect.width, 1);
+    buf.set_stringn(
+        rect.x,
+        rect.y,
+        ctx.marker(),
+        1,
+        ctx.on_surface(ctx.brand(), bg),
     );
+    let mut pen = Pen::new(
+        buf,
+        Rect::new(rect.x + 2, rect.y, rect.width.saturating_sub(4), 1),
+    );
+    pen.put(
+        &ctx.truncate(title, pen.room().saturating_sub(6)),
+        ctx.on_surface(ctx.brand(), bg),
+    );
+    put_right(buf, header_row, "Esc", ctx.on_surface(ctx.subtle(), bg));
+
+    let pad_x: u16 = if rect.width >= 36 { 2 } else { 1 };
     let padded = Rect::new(
-        inner.x.saturating_add(1),
-        inner.y,
-        inner.width.saturating_sub(2),
-        inner.height,
+        rect.x.saturating_add(pad_x),
+        rect.y.saturating_add(2),
+        rect.width.saturating_sub(pad_x.saturating_mul(2)),
+        rect.height.saturating_sub(3),
     );
     (rect, padded)
 }
@@ -2420,6 +2874,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
     let Some(modal) = state.modal.as_mut() else {
         return;
     };
+    apply_backdrop_scrim(frame.buffer_mut(), area, ctx.theme);
     let hits = &mut state.hits;
     match modal {
         ModalState::ThemePicker {
@@ -2448,6 +2903,63 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
             state.pane_rects.modal = layout.modal;
             hits.push(layout.ok_button, HitTarget::ConfirmOk);
             hits.push(layout.cancel_button, HitTarget::ConfirmCancel);
+        }
+        ModalState::CommandPalette { state: palette, .. } => {
+            let buf = frame.buffer_mut();
+            let filtered = palette.filtered_indices();
+            let height = modal_height(filtered.len(), 6, 10, 22);
+            let (outer, inner) = modal_box(buf, area, (78, height), &palette.title, ctx, hits);
+            state.pane_rects.modal = outer;
+            paint_input(
+                buf,
+                row_at(inner, 0),
+                &palette.query,
+                palette.query.len(),
+                &palette.placeholder,
+                ctx,
+            );
+            let list = list_rect(inner, 2, 0);
+            let width = usize::from(list.width.saturating_sub(2));
+            if filtered.is_empty() {
+                Pen::new(buf, row_at(list, 0)).put("No matching commands", ctx.muted());
+            } else {
+                let rows: Vec<Row> = filtered
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(vis_idx, &orig_idx)| {
+                        let entry = palette.entries.get(orig_idx)?;
+                        let right = if entry.shortcut.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Span::styled(entry.shortcut.clone(), ctx.fs.keycap)]
+                        };
+                        let group_w = if entry.detail.is_empty() {
+                            0
+                        } else {
+                            entry.detail.width() + 3
+                        };
+                        let budget = width
+                            .saturating_sub(spans_width(&right) + group_w + 2)
+                            .max(8);
+                        let mut left =
+                            vec![Span::styled(ctx.truncate(&entry.label, budget), ctx.text())];
+                        if !entry.detail.is_empty() {
+                            left.push(Span::styled(ctx.sep(), ctx.subtle()));
+                            left.push(Span::styled(entry.detail.clone(), ctx.subtle()));
+                        }
+                        Some(Row {
+                            item: Some(vis_idx),
+                            line: with_right(left, right, width),
+                        })
+                    })
+                    .collect();
+                let spec = ListSpec {
+                    selected: Some(palette.selected.min(filtered.len().saturating_sub(1))),
+                    focused: true,
+                    offset: 0,
+                };
+                paint_rows(buf, list, &rows, spec, ctx, hits, HitTarget::ModalRow);
+            }
         }
         ModalState::QuickAdd { input, cursor } => {
             let buf = frame.buffer_mut();

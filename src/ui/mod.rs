@@ -263,7 +263,7 @@ mod tests {
                 assert!(state.pane_rects.main.width > 0, "main pane missing: {ctx}");
                 assert_eq!(
                     state.pane_rects.inspector.width > 0,
-                    width >= INSPECTOR_HIDE_BELOW,
+                    width >= INSPECTOR_HIDE_BELOW && state.inspector_enabled(),
                     "inspector visibility: {ctx}"
                 );
                 assert_eq!(
@@ -271,9 +271,10 @@ mod tests {
                     width >= SIDEBAR_HIDE_BELOW,
                     "sidebar visibility: {ctx}"
                 );
-                assert!(screen.contains("WORKSTACK"), "sidebar rail: {ctx}");
+                if width >= SIDEBAR_HIDE_BELOW {
+                    assert!(screen.contains("WORKSPACE"), "sidebar rail: {ctx}");
+                }
                 if width >= 120 {
-                    assert!(screen.contains("OKRs"), "tab strip: {ctx}");
                     assert!(screen.contains("DEMO"), "demo badge: {ctx}");
                 }
             }
@@ -481,17 +482,66 @@ mod tests {
 
     #[test]
     fn clicking_a_tab_switches_view() {
+        // Wide terminal: single-nav rail click switches view.
+        let mut state = demo_state();
+        let mut wide = terminal(120, 36);
+        render(&mut wide, &mut state);
+        let (row, col) = (0..36u16)
+            .find_map(|r| find_cell(&wide, r, "Board").map(|c| (r, c)))
+            .expect("Board in sidebar rail");
+        handle_mouse(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.active_view, ActiveView::Board);
+
+        // Narrow terminal (sidebar hidden): top-bar compact tab switches view.
+        let mut narrow = terminal(60, 20);
+        render(&mut narrow, &mut state);
+        let col = find_cell(&narrow, 0, "1").expect("Focus tab on narrow top bar");
+        handle_mouse(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.active_view, ActiveView::Focus);
+    }
+
+    #[test]
+    fn command_palette_and_inspector_toggle_work() {
         let mut state = demo_state();
         let mut term = terminal(120, 36);
         render(&mut term, &mut state);
-        let column = find_cell(&term, 0, "Board").expect("Board tab");
-        let click = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        };
-        handle_mouse(&mut state, click);
+        assert!(state.pane_rects.inspector.width > 0);
+
+        // `i` collapses Inspector on Focus, and opens it on Board.
+        press(&mut state, 'i');
+        render(&mut term, &mut state);
+        assert_eq!(state.pane_rects.inspector.width, 0);
+
+        // Ctrl+K opens Command Palette, filters, and runs a command on Enter.
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::CommandPalette { .. })
+        ));
+        let screen = render(&mut term, &mut state);
+        assert!(screen.contains("Commands"), "palette rendered:\n{screen}");
+        type_text(&mut state, "Board view");
+        handle_key(&mut state, key(KeyCode::Enter));
+        assert!(state.modal.is_none());
         assert_eq!(state.active_view, ActiveView::Board);
     }
 

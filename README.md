@@ -74,11 +74,13 @@ live Theme Picker) are honoured.
 | `Space` | Fold / unfold objective | Objectives |
 | `n` | New key result | Objectives |
 | `N` | New objective | Objectives |
+| `Ctrl+K` | Command palette (fuzzy actions) | Global |
 | `a` | Quick add (!P1 @내일 #tag ~30m ^O-001) | Global |
 | `/` | Search everything | Global |
 | `u` `Ctrl+Z` | Undo last change | Global |
 | `Tab` | Next pane | Global |
 | `Shift+Tab` | Previous pane | Global |
+| `i` | Toggle inspector drawer | Global |
 | `z` | Zoom focused pane | Global |
 | `j` `↓` | Move down | Global |
 | `k` `↑` | Move up | Global |

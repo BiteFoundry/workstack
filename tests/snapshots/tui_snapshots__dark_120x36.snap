@@ -3,187 +3,187 @@ source: tests/tui_snapshots.rs
 expression: "views(Look::Dark, w, h).text"
 ---
 ── Focus ──
-╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
-│─ WORKSTACK ────────────│━ Focus · Ddd <today> ──────────────────────────────────│─ Inspector · T-0002 ─────────────────│
-│ 1 ◎ Focus            7 │ ◷ Checked in 09:15 · 1 done today                    │ Reply to Outlook thread: Q4 roadmap  │
-│ 2 ▦ Board            8 │                                                      │ review                               │
-│ 3 ▤ Inbox            6 │▸○ T-0002 P1 Reply to Outloo… · overdue <today-1> · ~20m  │ ○ Open · P1 · overdue <today-1> · ~20m   │
-│ 4 ◷ Review             │   Overdue                                            │ #email #roadmap                      │
-│ 5 ◆ Objectives       3 │ ◐ T-0004 P1 LIN-142 Fix… · due <today+1> · ~1h30m · 1/3  │ [⏎ Read] [📧 Outlook] [URL]          │
-│                        │   Due soon · Scheduled today · Started · ^O-002      │  Details  [Steps 0/0] [Log 0]        │
-│─ APPS ─────────────────│ ◐ T-0001 P0 Plugin inbox p… · due today · ~2h · 2/3  │  ▎ Context                           │
-│ 6 📧 Outlook         2 │   Due today · Started · ^O-001                       │                                      │
-│ 7 💬 Teams           1 │ ○ T-0012 P2 1:1 미팅 준비 — 커… · due <today+1> · ~30m   │  김지현 님이 Q4 로드맵 리뷰 일정을   │
-│ 8 🔷 Linear          1 │   Due soon · Scheduled today · ^O-003                │  물어봤습니다. 어제까지 회신하기로   │
-│ 9 🟦 Atlassian       1 │ ○ T-0003 P2 Teams 공지: v0.1 베… · due <today+2> · ~30m  │  했어요.                             │
-│ · 🟣 Obsidian        1 │   Due soon · ^O-001                                  │                                      │
-│ [R Pull]               │ ○ T-0005 P2 README 한/영 Q… · due <today+3> · ~1h · 0/2  │  ☐ 목요일 15:00 가능 여부 회신       │
-│                        │   P2 ready · ^O-001                                  │  ☐ 슬라이드 초안 링크 공유           │
-│                        │ ○ T-0007 P3 Obsidian 주간 회고 … · due <today+6> · ~25m  │  ☐ OKR 진행률 스냅샷 첨부            │
-│                        │   P3 ready · ^O-003                                  │                                      │
-│                        │                                                      │  │ Thread: Outlook on the web ↗      │
-│                        │ BLOCKED · 1                                          │                                      │
-│                        │ ○ T-0006 P0 Cut v0.1.0 re… · due <today+4> · ~45m · 0/2  │                                      │
-│                        │   ⊘ waits on T-0001 · ^O-001                         │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-╰────────────────────────────────────────────s Start · d Done · Enter Read · p Prio · x Drop · e Edit · n Step · a Add─╯
+  ◆ WorkStack   demo   DEMO   · Focus · Ddd <today>                                  Ctrl+K Commands   T Theme   ? Help
+
+  WORKSPACE                Focus · Ddd <today>            ◷ 09:15 · 1 done today      Inspector · T-0002         i Hide
+▎ ◎ Focus             7
+  ▦ Board             8    ▎ ○ Reply to Outlook thread: …   P1 · overdue <today-1>      Reply to Outlook thread: Q4
+  ▤ Inbox             6    ▎   T-0002 · Overdue · ~20m                              roadmap review
+  ◷ Review                   ◐ LIN-142 Fix board drag & drop…   P1 · due <today+1>      ○ Open · P1 · overdue <today-1> · ~20m
+  ◆ Objectives        3        T-0004 · Due soon · Scheduled today · Started ·      #email #roadmap
+                             ◐ Plugin inbox pull 동시 실행 &…   P0 · due today       ⏎ Read   ● Outlook   ↗ URL
+  APPS                         T-0001 · Due today · Started · ~2h · 2/3 · ^O-0
+  ● Outlook           2      ○ 1:1 미팅 준비 — 커리어 대화 …    P2 · due <today+1>      Details  Steps 0/0  Log 0
+  ● Teams             1        T-0012 · Due soon · Scheduled today · ~30m · ^O      ───────
+  ● Linear            1      ○ Teams 공지: v0.1 베타 테스터 …   P2 · due <today+2>        ▎ Context
+  ● Atlassian         1        T-0003 · Due soon · ~30m · ^O-001
+  ● Obsidian          1      ○ README 한/영 Quick Start 작성    P2 · due <today+3>        김지현 님이 Q4 로드맵 리뷰
+                               T-0005 · P2 ready · ~1h · 0/2 · ^O-001                 일정을 물어봤습니다. 어제까지
+   R Pull                    ○ Obsidian 주간 회고 템플릿 정리   P3 · due <today+6>        회신하기로 했어요.
+                               T-0007 · P3 ready · ~25m · ^O-003
+                                                                                      ☐ 목요일 15:00 가능 여부 회신
+                             BLOCKED · 1                                              ☐ 슬라이드 초안 링크 공유
+                             ○ Cut v0.1.0 release & publish …   P0 · due <today+4>        ☐ OKR 진행률 스냅샷 첨부
+                               T-0006 · ⊘ waits on T-0001 · ~45m · 0/2 · ^O-00
+                                                                                      │ Thread: Outlook on the web ↗
+
+
+
+
+
+
+
+
+
+
+
+
+  s Start  d Done  Enter Read  p Prio  x Drop                                            i Inspector   Ctrl+K Palette
 ── Board ──
-╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
-│─ WORKSTACK ────────────│━ Board ──────────────────────────────────────────────│─ Inspector · T-0006 ─────────────────│
-│ 1 ◎ Focus            7 │ ○ Open 6   │ ◐ Started 2│ ● Done 3   │ ⊘ Dropped 1   │ Cut v0.1.0 release & publish npm     │
-│ 2 ▦ Board            8 │▸T-0006 P0  │ T-0001 P0  │ T-0008 P1  │ T-0011 P3     │ packages                             │
-│ 3 ▤ Inbox            6 │ Cut v0.1.… │ Plugin in… │ Unify the… │ Legacy JSON … │ ○ Open · P0 · due <today+4> · ~45m       │
-│ 4 ◷ Review             │ T-0002 P1  │ T-0004 P1  │ T-0009 P1  │               │ #release ^O-001                      │
-│ 5 ◆ Objectives       3 │ Reply to … │ LIN-142 F… │ CI matrix… │               │ ⊘ waits on T-0001                    │
-│                        │ T-0003 P2  │            │ T-0010 P2  │               │  Details  [Steps 0/2] [Log 0]        │
-│─ APPS ─────────────────│ Teams 공…  │            │ FTS5 한국… │               │  ▎ Release checklist                 │
-│ 6 📧 Outlook         2 │ T-0005 P2  │            │            │               │                                      │
-│ 7 💬 Teams           1 │ README 한… │            │            │               │  ☐ Pull engine (T-0001) 완료 후 진행 │
-│ 8 🔷 Linear          1 │ T-0012 P2  │            │            │               │  ☐  cargo nextest run --all-targets  │
-│ 9 🟦 Atlassian       1 │ 1:1 미팅 … │            │            │               │  ☐ Tag & GitHub Release              │
-│ · 🟣 Obsidian        1 │ T-0007 P3  │            │            │               │  ☐ npm 패키지 6종 publish            │
-│ [R Pull]               │ Obsidian … │            │            │               │                                      │
-│                        │            │            │            │               │  ┌─ sh                               │
-│                        │            │            │            │               │  │ node scripts/sync-version.mjs     │
-│                        │            │            │            │               │  │ --check                           │
-│                        │            │            │            │               │  │ git tag v0.1.0 && git push origin │
-│                        │            │            │            │               │  │ v0.1.0                            │
-│                        │            │            │            │               │  └─                                  │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-│                        │            │            │            │               │                                      │
-╰────────────────────────────────────────s Start · d Done · Enter Read · p Prio · x Drop · e Edit · n Step · H/< Move←─╯
+  ◆ WorkStack   demo   DEMO   · Board                                              Ctrl+K Commands   T Theme   ? Help
+
+  WORKSPACE               Board                                                                            i Inspector
+  ◎ Focus             7
+▎ ▦ Board             8    ○ Open 6               ◐ Started 2            ● Done 3               ⊘ Dropped 1
+  ▤ Inbox             6   ▎ T-0006 P0 due <today+4>    T-0001 P0 due today    T-0008 P1              T-0011 P3
+  ◷ Review                ▎ Cut v0.1.0 release     Plugin inbox pull …    Unify theme tokens     Legacy JSON export fo
+  ◆ Objectives        3     T-0002 P1              T-0004 P1 due <today+1>    T-0009 P1
+                            Reply to Outlook th    LIN-142 Fix board d    CI matrix: Windows
+  APPS                      T-0003 P2 due <today+2>                           T-0010 P2
+  ● Outlook           2     Teams 공지: v0.1 베                           FTS5 한국어 검색 LI
+  ● Teams             1     T-0005 P2 due <today+3>
+  ● Linear            1     README 한/영 Quick
+  ● Atlassian         1     T-0012 P2 due <today+1>
+  ● Obsidian          1     1:1 미팅 준비 — 커…
+                            T-0007 P3 due <today+6>
+   R Pull                   Obsidian 주간 회고
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  s Start  d Done  Enter Read  p Prio  x Drop                                            i Inspector   Ctrl+K Palette
 ── Inbox ──
-╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
-│─ WORKSTACK ────────────│━ Inbox ──────────────────────────────────────────────│─ Inspector ──────────────────────────│
-│ 1 ◎ Focus            7 │  All 6   📧 Outlook 2   💬 Teams 1   🔷 Linear 1     │ Re: Q4 OKR 리뷰 일정 조율            │
-│ 2 ▦ Board            8 │ Enter Read · c Task · l Link · o App · x Dismiss     │ 📧 Outlook · C-0001 · inbox          │
-│ 3 ▤ Inbox            6 │▸📧 Re: Q4 OKR 리뷰 일정 조율                         │ [⏎ Read] [o App] [O URL]             │
-│ 4 ◷ Review             │    C-0001 · Outlook · From 김지현 · 목요일 오후 3시  │                                      │
-│ 5 ◆ Objectives       3 │ 📧 Invoice approval needed: Figma seats (Dec)        │  From 김지현 · 목요일 오후 3시       │
-│                        │    C-0002 · Outlook · From Finance Ops · Please appr │  괜찮으신가요? 슬라이드 초안         │
-│─ APPS ─────────────────│ 💬 #release-train                                    │  첨부했습니다.                       │
-│ 6 📧 Outlook         2 │    C-0003 · Teams · 박서준: v0.1 freeze는 금요일 17: │                                      │
-│ 7 💬 Teams           1 │ 🔷 LIN-157 Inbox triage shortcut conflicts with sea… │  Enter read · o app · O url · c task │
-│ 8 🔷 Linear          1 │    C-0004 · Linear · Assigned to you · Emma Park · ` │                                      │
-│ 9 🟦 Atlassian       1 │ 🟣 주간 회고: 딥워크 블록 3개 이상 확보              │                                      │
-│ · 🟣 Obsidian        1 │    C-0005 · Obsidian · Daily Note · Daily/<today-1> │                                      │
-│ [R Pull]               │ 🟦 OPS-88 Rotate staging API credentials             │                                      │
-│                        │    C-0006 · Atlassian · Task · To Do · Priority High │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-╰───────────────────────────────────────c Task · l Link · Enter Read · o App · x Dismiss · f Filter · a Add · / Search─╯
+  ◆ WorkStack   demo   DEMO   · Inbox                                              Ctrl+K Commands   T Theme   ? Help
+
+  WORKSPACE                Inbox                                                    Inspector                  i Hide
+  ◎ Focus             7
+  ▦ Board             8     All 6   ● Outlook 2   ● Teams 1   ● Linear 1            Re: Q4 OKR 리뷰 일정 조율
+▎ ▤ Inbox             6    Enter Read  c Task  l Link  o App  x Dismiss             ● Outlook · C-0001 · inbox
+  ◷ Review                                                                           ⏎ Read   o App   O URL
+  ◆ Objectives        3    ▎ ● Re: Q4 OKR 리뷰 일정 조율               Outlook
+                           ▎   C-0001 · From 김지현 · 목요일 오후 3시 괜찮으신        From 김지현 · 목요일 오후 3시
+  APPS                       ● Invoice approval needed: Figma seats…   Outlook        괜찮으신가요? 슬라이드 초안
+  ● Outlook           2        C-0002 · From Finance Ops · Please approve 3 ad        첨부했습니다.
+  ● Teams             1      ● #release-train                            Teams
+  ● Linear            1        C-0003 · 박서준: v0.1 freeze는 금요일 17:00입니        Enter read · o app · O url · c
+  ● Atlassian         1      ● LIN-157 Inbox triage shortcut conflic…   Linear
+  ● Obsidian          1        C-0004 · Assigned to you · Emma Park · `x` dism
+                             ● 주간 회고: 딥워크 블록 3개 이상 확보   Obsidian
+   R Pull                      C-0005 · Daily Note · Daily/<today-2>.md:14
+                             ● OPS-88 Rotate staging API credenti…   Atlassian
+                               C-0006 · Task · To Do · Priority High · Assigne
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  c Task  l Link  Enter Read  o App  x Dismiss                                           i Inspector   Ctrl+K Palette
 ── Review ──
-╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
-│─ WORKSTACK ────────────│━ Review · <today> ────────────────────────────────│─ Inspector · T-0002 ─────────────────│
-│ 1 ◎ Focus            7 │ ‹ Prev  Ddd <today>  today   Next ›               │ Reply to Outlook thread: Q4 roadmap  │
-│ 2 ▦ Board            8 │ Dd  Dd  Dd▃ Dd▃ Dd▄1 Dd▇1 Dd▃1                       │ review                               │
-│ 3 ▤ Inbox            6 │ [C Check-in] [w Log] [K Checkpoint] [r Copy MD]      │ ○ Open · P1 · overdue <today-1> · ~20m   │
-│ 4 ◷ Review             │                                                      │ #email #roadmap                      │
-│ 5 ◆ Objectives       3 │ CHECK-IN  09:15                                      │ [⏎ Read] [📧 Outlook] [URL]          │
-│                        │                                                      │  Details  [Steps 0/0] [Log 0]        │
-│─ APPS ─────────────────│ COMPLETED · 1                                        │  ▎ Context                           │
-│ 6 📧 Outlook         2 │   ● T-0009 P1 CI matrix: Windows / macOS / Linux     │                                      │
-│ 7 💬 Teams           1 │                                                      │  김지현 님이 Q4 로드맵 리뷰 일정을   │
-│ 8 🔷 Linear          1 │ IN PROGRESS · 2                                      │  물어봤습니다. 어제까지 회신하기로   │
-│ 9 🟦 Atlassian       1 │   ◐ T-0001 P0 Plugin inbox pull 동시 실행 & 타임아웃 │  했어요.                             │
-│ · 🟣 Obsidian        1 │   ◐ T-0004 P1 LIN-142 Fix board drag & drop flicker  │                                      │
-│ [R Pull]               │                                                      │  ☐ 목요일 15:00 가능 여부 회신       │
-│                        │ WORKLOG · 1h15m                                      │  ☐ 슬라이드 초안 링크 공유           │
-│                        │   ◷ Check-in 09:15                                   │  ☐ OKR 진행률 스냅샷 첨부            │
-│                        │   ◆ 1h15m Timeout + kill_on_drop 처리 T-0001         │                                      │
-│                        │   ◆ T-0001 Pull engine 절반 완료 — 병렬 실행 & 타임  │  │ Thread: Outlook on the web ↗      │
-│                        │       ✓ JoinSet 기반 동시 pull 구현, Timeout 시 mute │                                      │
-│                        │       → 401 / 로그인 오류 친화 메시지, Inbox 뷰 플러 │                                      │
-│                        │       ⚠ Teams CLI 토큰 만료 시 오류 포맷 확인 필요   │                                      │
-│                        │                                                      │                                      │
-│                        │ THIS WEEK  <today-6> → <today>                             │                                      │
-│                        │   3 done · 8h30m logged · 5 check-ins                │                                      │
-│                        │   r copies this day as Markdown · yr copies the week │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-╰───K Checkpoint · r Copy MD · a Add · / Search · u/Ctrl+Z Undo · R Pull · C Check-in · w Log · ? Help · q/Ctrl+C Quit─╯
+  ◆ WorkStack   demo   DEMO   · Review · <today>                                Ctrl+K Commands   T Theme   ? Help
+
+  WORKSPACE                Review · <today>                                      Inspector · T-0002         i Hide
+  ◎ Focus             7
+  ▦ Board             8     ‹ Prev  Ddd <today>  today   Next ›                  Reply to Outlook thread: Q4
+  ▤ Inbox             6     Dd  Dd  Dd▃ Dd▃ Dd▄1 Dd▇1 Dd▃1                          roadmap review
+▎ ◷ Review                   C Check-in   w Log   K Checkpoint   r Copy MD          ○ Open · P1 · overdue <today-1> · ~20m
+  ◆ Objectives        3                                                             #email #roadmap
+                             CHECK-IN  09:15                                         ⏎ Read   ● Outlook   ↗ URL
+  APPS
+  ● Outlook           2      COMPLETED · 1                                          Details  Steps 0/0  Log 0
+  ● Teams             1        ● T-0009 P1 CI matrix: Windows / macOS / Linux       ───────
+  ● Linear            1                                                               ▎ Context
+  ● Atlassian         1      IN PROGRESS · 2
+  ● Obsidian          1        ◐ T-0001 P0 Plugin inbox pull 동시 실행 & 타임         김지현 님이 Q4 로드맵 리뷰
+                               ◐ T-0004 P1 LIN-142 Fix board drag & drop flick        일정을 물어봤습니다. 어제까지
+   R Pull                                                                             회신하기로 했어요.
+                             WORKLOG · 1h15m
+                               ◷ Check-in 09:15                                       ☐ 목요일 15:00 가능 여부 회신
+                               ◆ 1h15m Timeout + kill_on_drop 처리 T-0001             ☐ 슬라이드 초안 링크 공유
+                               ◆ T-0001 Pull engine 절반 완료 — 병렬 실행 & 타        ☐ OKR 진행률 스냅샷 첨부
+                                   ✓ JoinSet 기반 동시 pull 구현, Timeout 시 m
+                                   → 401 / 로그인 오류 친화 메시지, Inbox 뷰          │ Thread: Outlook on the web ↗
+                                   ⚠ Teams CLI 토큰 만료 시 오류 포맷 확인 필
+
+                             THIS WEEK  <today-6> → <today>
+                               3 done · 8h30m logged · 5 check-ins
+                               r copies this day as Markdown · yr copies the w
+
+
+
+
+
+
+
+  K Checkpoint  r Copy MD  a Add  / Search  u/Ctrl+Z Undo                                i Inspector   Ctrl+K Palette
 ── Objectives ──
-╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
-│─ WORKSTACK ────────────│━ Objectives · <quarter> ───────────────────────────────│─ Inspector ──────────────────────────│
-│ 1 ◎ Focus            7 │▸▾ O-001 Ship BiteFoundry WorkS… ████░░  65%          │  Ship BiteFoundry WorkStack v0.1     │
-│ 2 ▦ Board            8 │    KR-01 Focus / Board / Inbox… █████░  85%  [-] [+] │  O-001 · <quarter> · active            │
-│ 3 ▤ Inbox            6 │    KR-02 Plugin inbox pull for… ████░░  70%  [-] [+] │  ████████░░░░ 65%                    │
-│ 4 ◷ Review             │    KR-03 README & 릴리스 노트 … ██░░░░  40%  [-] [+] │                                      │
-│ 5 ◆ Objectives       3 │      ◐ T-0001 P0 Plugin inbox pull 동시 실행 & 타…   │  KR-01 Focus / Board / Inbox / Revie │
-│                        │      ○ T-0006 P0 Cut v0.1.0 release & publish npm …  │    ███████░ 85% · 4 views            │
-│─ APPS ─────────────────│      ● T-0009 P1 CI matrix: Windows / macOS / Linux  │  KR-02 Plugin inbox pull for all Bit │
-│ 6 📧 Outlook         2 │      ○ T-0003 P2 Teams 공지: v0.1 베타 테스터 모집   │    ██████░░ 70% · 9/9 apps           │
-│ 7 💬 Teams           1 │      ○ T-0005 P2 README 한/영 Quick Start 작성       │  KR-03 README & 릴리스 노트 한/영 문 │
-│ 8 🔷 Linear          1 │      ● T-0010 P2 FTS5 한국어 검색 LIKE 폴백 검증     │    ███░░░░░ 40% · 2 docs             │
-│ 9 🟦 Atlassian       1 │ ▾ O-002 Unify Cross-App Termin… ███░░░  53%          │                                      │
-│ · 🟣 Obsidian        1 │    KR-04 공통 키맵 & 마우스 히… ████░░  60%  [-] [+] │  6 aligned tasks                     │
-│ [R Pull]               │    KR-05 Theme token parity ac… ███░░░  45%  [-] [+] │  +/- moves a KR 5% · e sets it exact │
-│                        │      ◐ T-0004 P1 LIN-142 Fix board drag & drop fli…  │                                      │
-│                        │      ● T-0008 P1 Unify theme tokens with bitefound…  │                                      │
-│                        │ ▾ O-003 Weekly Deep Work Rhythm ████░░  63%          │                                      │
-│                        │    KR-06 주 10시간 이상 딥워크… █████░  75%  [-] [+] │                                      │
-│                        │    KR-07 Daily check-in streak  █████░  80%  [-] [+] │                                      │
-│                        │    KR-08 금요일 주간 회고 작성  ██░░░░  35%  [-] [+] │                                      │
-│                        │      ○ T-0012 P2 1:1 미팅 준비 — 커리어 대화 아젠다  │                                      │
-│                        │      ○ T-0007 P3 Obsidian 주간 회고 템플릿 정리      │                                      │
-│                        │ ▾ Unaligned 1 active tasks without a goal            │                                      │
-│                        │      ○ T-0002 P1 Reply to Outlook thread: Q4 roadm…  │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-│                        │                                                      │                                      │
-╰───────────────────────────────────s Start · + KR +5% · d Done · - KR −5% · Enter Read · Space Fold · p Prio · x Drop─╯
+  ◆ WorkStack   demo   DEMO   · Objectives · <quarter>                               Ctrl+K Commands   T Theme   ? Help
+
+  WORKSPACE                Objectives · <quarter>                                     Inspector                  i Hide
+  ◎ Focus             7
+  ▦ Board             8    ▎ ▾ O-001 Ship BiteFoundry Wo… ████░░  65%                 Ship BiteFoundry WorkStack v0.1
+  ▤ Inbox             6         KR-01 Focus / Board / In… █████░  85%   −   +         O-001 · <quarter> · active
+  ◷ Review                      KR-02 Plugin inbox pull … ████░░  70%   −   +         ████████░░░░ 65%
+▎ ◆ Objectives        3         KR-03 README & 릴리스 노… ██░░░░  40%   −   +
+                                  ◐ T-0001 P0 Plugin inbox pull 동시 실행 & …         KR-01 Focus / Board / Inbox / R
+  APPS                            ○ T-0006 P0 Cut v0.1.0 release & publish n…           ███████░ 85% · 4 views
+  ● Outlook           2           ● T-0009 P1 CI matrix: Windows / macOS / L…         KR-02 Plugin inbox pull for all
+  ● Teams             1           ○ T-0003 P2 Teams 공지: v0.1 베타 테스터 …            ██████░░ 70% · 9/9 apps
+  ● Linear            1           ○ T-0005 P2 README 한/영 Quick Start 작성           KR-03 README & 릴리스 노트 한/
+  ● Atlassian         1           ● T-0010 P2 FTS5 한국어 검색 LIKE 폴백 검증           ███░░░░░ 40% · 2 docs
+  ● Obsidian          1      ▾ O-002 Unify Cross-App Ter… ███░░░  53%
+                                KR-04 공통 키맵 & 마우스… ████░░  60%   −   +         6 aligned tasks
+   R Pull                       KR-05 Theme token parity… ███░░░  45%   −   +         +/- moves a KR 5% · e sets it e
+                                  ◐ T-0004 P1 LIN-142 Fix board drag & drop …
+                                  ● T-0008 P1 Unify theme tokens with bitefo…
+                             ▾ O-003 Weekly Deep Work Rh… ████░░  63%
+                                KR-06 주 10시간 이상 딥…  █████░  75%   −   +
+                                KR-07 Daily check-in str… █████░  80%   −   +
+                                KR-08 금요일 주간 회고 …  ██░░░░  35%   −   +
+                                  ○ T-0012 P2 1:1 미팅 준비 — 커리어 대화 아…
+                                  ○ T-0007 P3 Obsidian 주간 회고 템플릿 정리
+                             ▾ Unaligned 1 active tasks without a goal
+                                  ○ T-0002 P1 Reply to Outlook thread: Q4 ro…
+
+
+
+
+
+
+
+
+  s Start  + KR +5%  d Done  - KR −5%  Enter Read                                        i Inspector   Ctrl+K Palette
