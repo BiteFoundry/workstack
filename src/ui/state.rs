@@ -19,6 +19,7 @@ use bitefoundry_tui_mouse::{
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 
 use crate::config::{config_dir, list_workspaces, user_plugins_dir, AppConfig};
 use crate::domain::{
@@ -30,7 +31,7 @@ use crate::models::{
     ObjectiveWithKrs, SearchHit, Task, TaskDetail, TaskPatch, TaskStatus, UndoAction,
     WeeklySummary,
 };
-use crate::plugins::{PluginRegistry, PluginStatus};
+use crate::plugins::{PluginRegistry, PluginStatus, PullReport};
 use crate::storage::WorkStore;
 use crate::ui::actions::{ActionId, ActionScope};
 use crate::ui::theme::Theme;
@@ -43,6 +44,9 @@ pub const DIVIDER_SIDEBAR: u8 = 0;
 pub const DIVIDER_INSPECTOR: u8 = 1;
 pub const SCROLL_MAIN: u8 = 0;
 pub const SCROLL_INSPECTOR: u8 = 1;
+pub const SCROLL_READER: u8 = 2;
+/// Board column scrollbars use ids `SCROLL_BOARD..SCROLL_BOARD + 4`.
+pub const SCROLL_BOARD: u8 = 10;
 /// Collapse key for the synthetic `Unaligned` group in the Objectives tree.
 pub const UNALIGNED_KEY: &str = "__unaligned__";
 const SEARCH_LIMIT: usize = 30;
@@ -186,6 +190,16 @@ pub struct ReaderState {
     pub note: Option<String>,
     pub request_id: u64,
     pub scroll: usize,
+    /// Rendered body, reused while width, theme and body are unchanged.
+    pub rendered: ReaderLines,
+}
+
+/// Markdown lines cached per `(width, theme id, body hash)` so hover and spinner frames never
+/// re-parse the Reader body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReaderLines {
+    pub key: Option<(u16, String, u64)>,
+    pub lines: Vec<Line<'static>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -246,6 +260,7 @@ pub enum ModalState {
         selected: usize,
         creating: bool,
         new_name: String,
+        new_cursor: usize,
     },
     ThemePicker {
         state: Box<ThemePickerState>,
@@ -333,9 +348,14 @@ pub struct PluginRow {
     pub id: String,
     pub name: String,
     pub icon: String,
+    /// Manifest ASCII badge (`M` Outlook, `O` Obsidian, `1` OneNote, …).
+    pub ascii: String,
     pub installed: bool,
     pub enabled: bool,
     pub unread: usize,
+    /// Last pull error, and whether it is an expected (muted) one such as "sign in needed".
+    pub last_error: Option<String>,
+    pub muted: bool,
 }
 
 /// Stable plugin id of a registry entry.
@@ -349,22 +369,25 @@ impl PluginRow {
             id: plugin_status_id(status),
             name: status.manifest.name.to_string(),
             icon: status.manifest.icon.to_string(),
+            ascii: status.manifest.ascii.to_string(),
             installed: status.installed,
             enabled,
             unread,
+            last_error: status.last_error.clone(),
+            muted: status.muted,
         }
     }
 
-    /// Icon for the rail and chips (ASCII mode uses the first letter in brackets).
+    /// Icon for the rail and chips (ASCII mode uses the manifest badge, e.g. `[M]`).
     pub fn glyph(&self, ascii: bool) -> String {
         if ascii || self.icon.is_empty() {
-            let first = self
-                .name
+            let badge = self
+                .ascii
                 .chars()
-                .next()
-                .map(|c| c.to_ascii_uppercase())
-                .unwrap_or('?');
-            format!("[{first}]")
+                .find(char::is_ascii_graphic)
+                .or_else(|| self.name.chars().find(char::is_ascii_alphanumeric))
+                .map_or('?', |c| c.to_ascii_uppercase());
+            format!("[{badge}]")
         } else {
             self.icon.clone()
         }
@@ -386,6 +409,8 @@ pub struct PaneRects {
     pub board_cols: [Rect; 4],
     pub main_scrollbar: Option<ScrollbarGeom>,
     pub inspector_scrollbar: Option<ScrollbarGeom>,
+    pub board_scrollbars: [Option<ScrollbarGeom>; 4],
+    pub reader_scrollbar: Option<ScrollbarGeom>,
     pub modal: Rect,
 }
 
@@ -574,6 +599,20 @@ impl AppState {
     }
 
     fn try_reload(&mut self) -> Result<()> {
+        // Selections follow their ids, so background pulls and re-sorts never move the cursor
+        // onto a different item.
+        let prev_focus = self
+            .focus_item(self.focus_selected)
+            .map(|item| item.task.id.clone());
+        let prev_board: Vec<Option<String>> = self
+            .board_tasks
+            .iter()
+            .zip(self.board_row)
+            .map(|(col, row)| col.get(row).map(|t| t.id.clone()))
+            .collect();
+        let prev_inbox = self.selected_inbox().map(|item| item.id.clone());
+        let prev_obj = self.selected_obj_row().cloned();
+
         let today = today();
         self.focus = compute_focus_board(&self.store, today)?;
 
@@ -617,6 +656,26 @@ impl AppState {
         self.obj_tasks = obj_tasks;
         self.unaligned_tasks = unaligned;
         self.rebuild_obj_rows();
+
+        if let Some(id) = prev_focus {
+            if let Some(idx) = (0..self.focus_len())
+                .find(|&i| self.focus_item(i).is_some_and(|item| item.task.id == id))
+            {
+                self.focus_selected = idx;
+            }
+        }
+        for (col, prev) in prev_board.into_iter().enumerate() {
+            let found = prev.and_then(|id| self.board_tasks[col].iter().position(|t| t.id == id));
+            if let Some(row) = found {
+                self.board_row[col] = row;
+            }
+        }
+        if let Some(pos) = prev_inbox.and_then(|id| self.inbox.iter().position(|i| i.id == id)) {
+            self.inbox_selected = pos;
+        }
+        if let Some(pos) = prev_obj.and_then(|row| self.obj_rows.iter().position(|r| *r == row)) {
+            self.obj_selected = pos;
+        }
 
         self.clamp_selections();
         self.sync_inspector();
@@ -694,6 +753,10 @@ impl AppState {
         if id != current {
             if self.detail_editing {
                 self.commit_detail_edit();
+                if self.detail_editing {
+                    // The save failed: keep the draft attached to the task it was written for.
+                    return;
+                }
             }
             self.inspector_scroll = 0;
             self.selected_subtask = 0;
@@ -1268,8 +1331,23 @@ impl AppState {
     // ───────────────────────────── Inbox ─────────────────────────────
 
     pub fn convert_selected_inbox(&mut self) {
-        let Some(item) = self.selected_inbox().cloned() else {
-            self.toasts.info("Inbox zero — nothing to convert");
+        match self.selected_inbox().map(|item| item.id.clone()) {
+            Some(id) => self.convert_inbox_by_id(&id),
+            None => self.toasts.info("Inbox zero — nothing to convert"),
+        }
+    }
+
+    fn inbox_item_by_id(&mut self, id: &str) -> Option<InboxItem> {
+        let item = self.inbox.iter().find(|item| item.id == id).cloned();
+        if item.is_none() {
+            self.toasts.info(format!("{id} is no longer in the Inbox"));
+        }
+        item
+    }
+
+    /// Converts exactly `id` (the Reader's item), whatever the list cursor points at.
+    pub fn convert_inbox_by_id(&mut self, id: &str) {
+        let Some(item) = self.inbox_item_by_id(id) else {
             return;
         };
         match self.store.convert_inbox_to_task(&item.id, None) {
@@ -1297,8 +1375,15 @@ impl AppState {
     }
 
     pub fn dismiss_selected_inbox(&mut self) {
-        let Some(item) = self.selected_inbox().cloned() else {
-            self.toasts.info("Inbox zero — nothing to dismiss");
+        match self.selected_inbox().map(|item| item.id.clone()) {
+            Some(id) => self.dismiss_inbox_by_id(&id),
+            None => self.toasts.info("Inbox zero — nothing to dismiss"),
+        }
+    }
+
+    /// Dismisses exactly `id` (the Reader's item), whatever the list cursor points at.
+    pub fn dismiss_inbox_by_id(&mut self, id: &str) {
+        let Some(item) = self.inbox_item_by_id(id) else {
             return;
         };
         match self
@@ -1578,9 +1663,34 @@ impl AppState {
             if let Some(pos) = self.inbox.iter().position(|i| i.id == id) {
                 self.inbox_selected = pos;
             }
+            self.sync_inspector();
         } else {
+            if kind == "worklog" {
+                if let Some(day) = id.parse::<i64>().ok().and_then(|wid| self.worklog_day(wid)) {
+                    self.review_day = day;
+                    self.review_scroll = 0;
+                }
+            }
             self.set_view(ActiveView::Review);
+            self.reload_all();
         }
+    }
+
+    /// Day a worklog entry belongs to (search hits only carry the entry id).
+    fn worklog_day(&mut self, id: i64) -> Option<NaiveDate> {
+        let entries = match self
+            .store
+            .list_worklogs_range("0001-01-01", &fmt_day(today()))
+        {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.toasts
+                    .error(format!("Couldn't open that log: {err:#}"));
+                return None;
+            }
+        };
+        let entry = entries.into_iter().find(|entry| entry.id == id)?;
+        NaiveDate::parse_from_str(&entry.day, "%Y-%m-%d").ok()
     }
 
     pub fn open_prompt(&mut self, kind: PromptKind) {
@@ -1807,34 +1917,41 @@ impl AppState {
         self.inspector_tab = InspectorTab::Details;
     }
 
-    /// Saves the inline draft (Esc / Ctrl+S / click-away all save — nothing is lost).
+    /// Saves the inline draft (Esc / Ctrl+S / click-away all save — nothing is lost). When the
+    /// save fails the editor stays open with the draft intact.
     pub fn commit_detail_edit(&mut self) {
         if !self.detail_editing {
             return;
         }
-        self.detail_editing = false;
-        self.detail_cursor = 0;
-        let draft = std::mem::take(&mut self.detail_draft);
         let Some(detail) = &self.selected_task_detail else {
+            self.end_detail_edit();
             return;
         };
-        if detail.task.detail == draft {
+        if detail.task.detail == self.detail_draft {
+            self.end_detail_edit();
             return;
         }
         let id = detail.task.id.clone();
         let patch = TaskPatch {
-            detail: Some(draft),
+            detail: Some(self.detail_draft.clone()),
             ..TaskPatch::default()
         };
         match self.store.update_task(&id, patch) {
             Ok(_) => {
+                self.end_detail_edit();
                 self.toasts.success(format!("Saved details for {id}"));
                 self.reload_all();
             }
-            Err(err) => self
-                .toasts
-                .error(format!("Couldn't save details for {id}: {err:#}")),
+            Err(err) => self.toasts.error(format!(
+                "Couldn't save details for {id}: {err:#} (draft kept)"
+            )),
         }
+    }
+
+    fn end_detail_edit(&mut self) {
+        self.detail_editing = false;
+        self.detail_cursor = 0;
+        self.detail_draft.clear();
     }
 
     // ───────────────────────────── Modals ─────────────────────────────
@@ -1853,6 +1970,7 @@ impl AppState {
             selected,
             creating: false,
             new_name: String::new(),
+            new_cursor: 0,
         });
     }
 
@@ -1892,8 +2010,14 @@ impl AppState {
         self.toasts.info(format!("Pulling {what}…"));
     }
 
-    /// Applies a finished background pull (fresh registry statuses + new inbox counts).
-    pub fn finish_pull(&mut self, registry: PluginRegistry, reports: usize, only: Option<String>) {
+    /// Applies a finished background pull (fresh registry statuses + new inbox counts) and
+    /// reports failures instead of a green "up to date".
+    pub fn finish_pull(
+        &mut self,
+        registry: PluginRegistry,
+        reports: &[PullReport],
+        only: Option<String>,
+    ) {
         let before = self.total_inbox_count();
         self.plugins = registry;
         self.plugin_pull_in_flight = false;
@@ -1902,12 +2026,28 @@ impl AppState {
         let what = only
             .as_deref()
             .map_or_else(|| "apps".to_string(), |id| self.plugin_label(id).1);
-        if reports == 0 {
+        let failed: Vec<&PullReport> = reports.iter().filter(|r| !r.is_ok() && !r.muted).collect();
+        let muted: Vec<&PullReport> = reports.iter().filter(|r| !r.is_ok() && r.muted).collect();
+        if !failed.is_empty() {
+            let detail: Vec<String> = failed.iter().map(|r| r.summary_line()).collect();
+            let new = if added > 0 {
+                format!(" · {added} new in Inbox")
+            } else {
+                String::new()
+            };
+            self.toasts
+                .error(format!("Pull failed · {}{new}", detail.join("; ")));
+        } else if reports.is_empty() {
             self.toasts
                 .info(format!("No installed {what} to pull from yet"));
         } else if added > 0 {
             self.toasts
                 .success(format!("Pulled {what} · {added} new in Inbox"));
+        } else if let Some(first) = muted.first() {
+            let ids: Vec<&str> = muted.iter().map(|r| r.plugin_id.as_str()).collect();
+            let reason = first.error.as_deref().unwrap_or("needs attention");
+            self.toasts
+                .warn(format!("{} not pulled · {reason}", ids.join(", ")));
         } else {
             self.toasts
                 .success(format!("Pulled {what} · inbox up to date"));
@@ -1969,7 +2109,7 @@ impl AppState {
         if !item.source_ref.trim().is_empty() && item.source_ref != item.title {
             meta_parts.push(item.source_ref.clone());
         }
-        let meta = meta_parts.join(" · ");
+        let meta = meta_parts.join(self.sep());
         let fallback_body = if item.summary.trim().is_empty() {
             "No saved summary yet.".to_string()
         } else {
@@ -1982,11 +2122,12 @@ impl AppState {
             fallback_body,
         );
 
+        let plugin_id = self.app_plugin_id(Some(&item.plugin_id));
         self.modal = Some(ModalState::Reader(Box::new(ReaderState {
             target: ReaderTarget::Inbox(item.id.clone()),
             item_id: item.id.clone(),
             title: item.title.clone(),
-            plugin_id: Some(item.plugin_id.clone()),
+            plugin_id,
             source_ref: (!item.source_ref.trim().is_empty()).then(|| item.source_ref.clone()),
             source_url: item.source_url.clone(),
             meta,
@@ -1995,7 +2136,24 @@ impl AppState {
             note,
             request_id,
             scroll: 0,
+            rendered: ReaderLines::default(),
         })));
+    }
+
+    /// Plugin id worth an `[o Open App]` button: registered apps only (never `manual`).
+    pub fn app_plugin_id(&self, plugin_id: Option<&str>) -> Option<String> {
+        plugin_id
+            .filter(|pid| self.plugins.get(pid).is_some())
+            .map(str::to_string)
+    }
+
+    /// Inline separator honouring `--no-nerd-fonts` ASCII mode.
+    pub const fn sep(&self) -> &'static str {
+        if self.ascii {
+            " | "
+        } else {
+            " · "
+        }
     }
 
     /// `Enter` / double-click on a task: opens the in-app Reader overlay with the task's
@@ -2013,7 +2171,7 @@ impl AppState {
             let (glyph, name) = self.plugin_label(pid);
             meta_parts.push(format!("{glyph} {name}"));
         }
-        let meta = meta_parts.join(" · ");
+        let meta = meta_parts.join(self.sep());
 
         let mut sections = Vec::new();
         if !task.detail.trim().is_empty() {
@@ -2051,11 +2209,12 @@ impl AppState {
             (fallback_body, false, None, 0)
         };
 
+        let plugin_id = self.app_plugin_id(task.source_plugin.as_deref());
         self.modal = Some(ModalState::Reader(Box::new(ReaderState {
             target: ReaderTarget::Task(task.id.clone()),
             item_id: task.id.clone(),
             title: task.title.clone(),
-            plugin_id: task.source_plugin.clone(),
+            plugin_id,
             source_ref: task.source_ref.clone(),
             source_url: task.source_url.clone(),
             meta,
@@ -2064,6 +2223,7 @@ impl AppState {
             note,
             request_id,
             scroll: 0,
+            rendered: ReaderLines::default(),
         })));
     }
 
@@ -2086,11 +2246,13 @@ impl AppState {
         let Some(status) = self.plugins.get(pid) else {
             return (fallback_body, false, None, 0);
         };
-        if !status.installed {
-            let note = format!(
-                "{} isn't installed on PATH — showing saved preview",
-                status.manifest.name
-            );
+        if !status.enabled || !status.installed {
+            let why = if status.enabled {
+                "isn't installed on PATH"
+            } else {
+                "is disabled"
+            };
+            let note = format!("{} {why}; showing saved preview", status.manifest.name);
             return (fallback_body, false, Some(note), 0);
         }
         if PluginRegistry::read_item_command(&status.manifest, sref).is_none() {
@@ -2195,11 +2357,15 @@ impl AppState {
                         .and_then(|sref| PluginRegistry::open_item_command(&status.manifest, sref))
                         .or_else(|| PluginRegistry::tui_command(&status.manifest))?
                 };
-                Some((PluginRow::from_status(status, 0, true), program, args))
+                Some((
+                    PluginRow::from_status(status, 0, status.enabled),
+                    program,
+                    args,
+                ))
             });
         let url = url.filter(|u| is_openable_url(u));
         if let Some((row, program, args)) = native {
-            if row.installed {
+            if row.enabled && row.installed {
                 self.pending_handoff = Some(PendingHandoff {
                     plugin_id: row.id,
                     label: format!("{} · {label}", row.name),
@@ -2209,8 +2375,12 @@ impl AppState {
                 return true;
             }
             if url.is_none() {
-                self.toasts
-                    .info(format!("{} isn't installed on PATH", row.name));
+                let why = if row.enabled {
+                    "isn't installed on PATH"
+                } else {
+                    "is disabled"
+                };
+                self.toasts.info(format!("{} {why}", row.name));
                 return false;
             }
         }

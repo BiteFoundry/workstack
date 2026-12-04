@@ -12,7 +12,7 @@ use bitefoundry_theme::draw_theme_picker_layout;
 use bitefoundry_tui_chrome::{
     centered_modal_rect, clear_box_area, draw_rounded_frame, paint_vertical_divider,
     render_confirm_modal_with_layout, render_help_modal, render_responsive_keycap_hints_clickable,
-    render_section_header, render_which_key_for_leader, selection_offset, truncate_width,
+    render_section_header, render_which_key_for_leader, selection_offset, truncate_width_ascii,
     wrap_plain_text, FrameHeader, FrameHint, FrameStyles, FrameTab, HelpModalConfig, IconSet,
     ToastLevel,
 };
@@ -20,6 +20,8 @@ use bitefoundry_tui_mouse::{
     render_drag_drop_overlay, render_scrollbar, render_selection_highlight, HitMap, LinkHitMap,
     ScrollbarGeom, ScrollbarStyle,
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use chrono::NaiveDate;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -34,8 +36,9 @@ use crate::models::{FocusItem, Task, TaskDetail, TaskStatus, WorklogEntry, Workl
 use crate::ui::actions::{hint_actions, leader_title, ActionId, REGISTRY};
 use crate::ui::state::{
     current_quarter, fmt_day, today, ActiveView, AppState, FrameButton, HitTarget, InspectorTab,
-    ModalState, ObjTreeRow, PaneFocus, PaneRects, PromptKind, ReaderState, ReaderTarget,
-    DIVIDER_INSPECTOR, DIVIDER_SIDEBAR, INSPECTOR_MIN_WIDTH, SIDEBAR_MIN_WIDTH, UNALIGNED_KEY,
+    ModalState, ObjTreeRow, PaneFocus, PaneRects, PromptKind, ReaderLines, ReaderState,
+    ReaderTarget, DIVIDER_INSPECTOR, DIVIDER_SIDEBAR, INSPECTOR_MIN_WIDTH, SIDEBAR_MIN_WIDTH,
+    UNALIGNED_KEY,
 };
 use crate::ui::theme::{progress_bar, status_glyph, Theme};
 
@@ -97,7 +100,7 @@ const INBOX_HINTS: &[(&str, &str, ActionId)] = &[
 const REVIEW_BUTTONS: &[(&str, &str, ActionId)] = &[
     ("C", "Check-in", ActionId::Checkin),
     ("w", "Log", ActionId::Worklog),
-    ("k", "Checkpoint", ActionId::Checkpoint),
+    ("K", "Checkpoint", ActionId::Checkpoint),
     ("r", "Copy MD", ActionId::CopyReport),
 ];
 
@@ -179,6 +182,27 @@ impl Ctx<'_> {
         }
     }
 
+    /// Chrome text with its Unicode punctuation spelled in ASCII under `--no-nerd-fonts`
+    /// (never applied to user content).
+    fn chrome(&self, text: &str) -> String {
+        if !self.ascii {
+            return text.to_string();
+        }
+        text.replace('·', "|")
+            .replace('…', "...")
+            .replace('—', "-")
+            .replace('→', "->")
+            .replace('←', "<-")
+            .replace('−', "-")
+            .replace('‹', "<")
+            .replace('›', ">")
+    }
+
+    /// Width-truncation with `...` instead of `…` in ASCII mode.
+    fn truncate(&self, text: &str, width: usize) -> String {
+        truncate_width_ascii(text, width, self.ascii)
+    }
+
     const fn scrollbar_mode(&self) -> ScrollbarStyle {
         if self.ascii {
             ScrollbarStyle::BareAscii
@@ -226,6 +250,10 @@ impl Out {
         state.obj_offset = self.obj_offset;
         state.review_scroll = self.review_scroll;
         state.inspector_scroll = self.inspector_scroll;
+        // A resize can hide the rail; never leave keyboard focus on an invisible pane.
+        if state.pane_rects.sidebar.width == 0 && state.pane_focus == PaneFocus::Sidebar {
+            state.pane_focus = PaneFocus::Main;
+        }
     }
 }
 
@@ -360,7 +388,11 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     let buf = frame.buffer_mut();
     if let Some((pane, anchor, cursor)) = state.selection.active_range() {
-        let style = theme.tokens().selection_style();
+        // Reversed + underlined so a drag across the (same-background) selected row shows.
+        let style = theme
+            .tokens()
+            .selection_style()
+            .add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
         render_selection_highlight(buf, pane, anchor, cursor, style);
     }
     render_drag_drop_overlay(
@@ -370,18 +402,55 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         theme.brand_pill(true),
         theme.tokens().error_style(),
     );
-    state.last_buffer = Some(buf.clone());
+    // Drag-select copy reads this snapshot; skip the full-buffer clone when nothing is selected.
+    state.last_buffer = state.selection.pane().is_some().then(|| buf.clone());
 }
 
 // ───────────────────────────── Chrome ─────────────────────────────
 
-fn tab_label(state: &AppState, view: ActiveView) -> String {
+/// Tab label density: counts when there is room, plain names, or (narrow) the active name
+/// plus bare numbers for the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabDensity {
+    Counts,
+    Plain,
+    Compact,
+}
+
+fn tab_label(state: &AppState, view: ActiveView, density: TabDensity) -> String {
     let n = view.index() + 1;
-    match view {
-        ActiveView::Focus => format!("{n} Focus({})", state.focus.queue.len()),
-        ActiveView::Inbox => format!("{n} Inbox({})", state.total_inbox_count()),
-        other => format!("{n} {}", other.tab_label()),
+    match (density, view) {
+        (TabDensity::Compact, view) if view != state.active_view => n.to_string(),
+        (TabDensity::Counts, ActiveView::Focus) => {
+            format!("{n} Focus({})", state.focus.queue.len())
+        }
+        (TabDensity::Counts, ActiveView::Inbox) => {
+            format!("{n} Inbox({})", state.total_inbox_count())
+        }
+        (_, view) => format!("{n} {}", view.tab_label()),
     }
+}
+
+/// Densest tab labels that still leave room for the `[T Theme]` / `[? Help]` hints, mirroring
+/// `draw_rounded_frame`: hints fit when `5 + title + Σ(tab + 3) + 22 < width`.
+fn tab_labels(state: &AppState, width: u16, title: &str) -> Vec<String> {
+    let badge = if state.demo { 7 } else { 0 };
+    let title_w = UnicodeWidthStr::width(title).min(18) + badge;
+    let mut labels = Vec::new();
+    for density in [TabDensity::Counts, TabDensity::Plain, TabDensity::Compact] {
+        labels = ActiveView::ALL
+            .into_iter()
+            .map(|view| tab_label(state, view, density))
+            .collect();
+        let tabs_w: usize = labels
+            .iter()
+            .map(|l| UnicodeWidthStr::width(l.as_str()).min(24) + 3)
+            .sum();
+        if 27 + title_w + tabs_w < usize::from(width) {
+            break;
+        }
+    }
+    labels
 }
 
 fn draw_chrome(
@@ -391,12 +460,18 @@ fn draw_chrome(
     ctx: &Ctx<'_>,
     out: &mut Out,
 ) -> Rect {
+    let title = format!(
+        "WorkStack{}{}",
+        ctx.sep(),
+        sanitize_terminal_inline(&state.workspace)
+    );
     let tabs: Vec<FrameTab> = ActiveView::ALL
         .into_iter()
+        .zip(tab_labels(state, area.width, &title))
         .enumerate()
-        .map(|(index, view)| FrameTab {
+        .map(|(index, (view, label))| FrameTab {
             index,
-            label: tab_label(state, view),
+            label,
             active: view == state.active_view,
         })
         .collect();
@@ -416,11 +491,6 @@ fn draw_chrome(
             active: help_open,
         },
     ];
-    let title = format!(
-        "WorkStack{}{}",
-        ctx.sep(),
-        sanitize_terminal_inline(&state.workspace)
-    );
     let header = FrameHeader {
         title_prefix: &title,
         mode_badge: state
@@ -702,7 +772,7 @@ fn task_spans(
     let glyph = status_glyph(task.status, ctx.ascii);
     let prefix_w = UnicodeWidthStr::width(glyph) + task.id.width() + 6;
     let budget = width.saturating_sub(prefix_w + spans_width(&suffix)).max(6);
-    let title = truncate_width(&sanitize_terminal_inline(&task.title), budget);
+    let title = ctx.truncate(&sanitize_terminal_inline(&task.title), budget);
     let title_style = match task.status {
         TaskStatus::Open => ctx.text(),
         TaskStatus::Started => ctx.bold(),
@@ -958,7 +1028,10 @@ fn draw_focus(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         }
         None => {
             status.push(Span::styled(clock, ctx.warning()));
-            status.push(Span::styled(" No check-in yet · C", ctx.warning()));
+            status.push(Span::styled(
+                ctx.chrome(" No check-in yet · C"),
+                ctx.warning(),
+            ));
         }
     }
     status.push(Span::styled(
@@ -976,7 +1049,7 @@ fn draw_focus(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         rows.push(Row::blank());
         let style = ctx.warning().add_modifier(Modifier::BOLD);
         rows.push(Row::text(
-            format!("BLOCKED · {}", state.focus.blocked.len()),
+            format!("BLOCKED{}{}", ctx.sep(), state.focus.blocked.len()),
             style,
         ));
         for (i, item) in state.focus.blocked.iter().enumerate() {
@@ -984,9 +1057,12 @@ fn draw_focus(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         }
     }
     if state.focus_len() == 0 {
-        rows.push(Row::text("Nothing queued — you're clear.", ctx.success()));
         rows.push(Row::text(
-            "a adds a task · 3 triages the Inbox · 5 plans OKRs",
+            ctx.chrome("Nothing queued — you're clear."),
+            ctx.success(),
+        ));
+        rows.push(Row::text(
+            ctx.chrome("a adds a task · 3 triages the Inbox · 5 plans OKRs"),
             ctx.muted(),
         ));
     }
@@ -1035,7 +1111,7 @@ fn push_focus_item(
         );
         second.push(Span::styled(text, ctx.warning()));
     } else {
-        second.push(Span::styled(clean(&item.reason), ctx.muted()));
+        second.push(Span::styled(ctx.chrome(&clean(&item.reason)), ctx.muted()));
     }
     if !item.objective_ids.is_empty() {
         let goals = format!("{}^{}", ctx.sep(), item.objective_ids.join(" ^"));
@@ -1052,7 +1128,7 @@ fn draw_board(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
             area.x + 1,
             area.y,
             msg,
-            usize::from(area.width),
+            usize::from(area.width.saturating_sub(2)),
             ctx.muted(),
         );
         return;
@@ -1125,7 +1201,7 @@ fn draw_board(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
             } else {
                 ctx.theme.task_status_style(status)
             };
-            let title = truncate_width(&sanitize_terminal_inline(&task.title), text_w);
+            let title = ctx.truncate(&sanitize_terminal_inline(&task.title), text_w);
             rows.push(Row::item(i, first));
             rows.push(Row::item(i, vec![Span::styled(title, title_style)]));
         }
@@ -1149,10 +1225,11 @@ fn draw_board(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
             width,
             area.height.saturating_sub(1),
         );
-        let (offset, _) = paint_rows(buf, list, &rows, spec, ctx, &mut out.hits, |row| {
+        let (offset, geom) = paint_rows(buf, list, &rows, spec, ctx, &mut out.hits, |row| {
             HitTarget::BoardCard { col, row }
         });
         out.board_offset[col] = offset;
+        out.rects.board_scrollbars[col] = geom;
         x = x.saturating_add(col_w + 1);
     }
 }
@@ -1221,7 +1298,7 @@ fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         let (glyph, name) = state.plugin_label(&item.plugin_id);
         let glyph = clean(&glyph);
         let budget = width.saturating_sub(UnicodeWidthStr::width(glyph.as_str()) + 1);
-        let title = truncate_width(&sanitize_terminal_inline(&item.title), budget);
+        let title = ctx.truncate(&sanitize_terminal_inline(&item.title), budget);
         rows.push(Row::item(
             idx,
             vec![
@@ -1252,7 +1329,7 @@ fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
             ctx.success(),
         ));
         rows.push(Row::text(
-            "R pulls your apps · I captures by hand",
+            ctx.chrome("R pulls your apps · I captures by hand"),
             ctx.muted(),
         ));
     }
@@ -1388,9 +1465,12 @@ fn review_rows(state: &AppState, ctx: &Ctx<'_>) -> Vec<Row> {
         ("COMPLETED", &review.completed_tasks),
         ("IN PROGRESS", &review.started_tasks),
     ] {
-        rows.push(Row::text(format!("{label} · {}", tasks.len()), heading));
+        rows.push(Row::text(
+            format!("{label}{}{}", ctx.sep(), tasks.len()),
+            heading,
+        ));
         if tasks.is_empty() {
-            rows.push(Row::text("  —", ctx.subtle()));
+            rows.push(Row::text(ctx.chrome("  —"), ctx.subtle()));
         }
         for task in tasks {
             let mut spans = vec![Span::raw("  ")];
@@ -1401,12 +1481,16 @@ fn review_rows(state: &AppState, ctx: &Ctx<'_>) -> Vec<Row> {
     }
 
     rows.push(Row::text(
-        format!("WORKLOG · {}", format_minutes(review.total_minutes)),
+        format!(
+            "WORKLOG{}{}",
+            ctx.sep(),
+            format_minutes(review.total_minutes)
+        ),
         heading,
     ));
     if review.worklogs.is_empty() {
         rows.push(Row::text(
-            "  w logs work · k saves a checkpoint",
+            ctx.chrome("  w logs work · K saves a checkpoint"),
             ctx.subtle(),
         ));
     }
@@ -1435,7 +1519,7 @@ fn review_rows(state: &AppState, ctx: &Ctx<'_>) -> Vec<Row> {
         ctx.secondary(),
     ));
     rows.push(Row::text(
-        "  r copies this day as Markdown · yr copies the week",
+        ctx.chrome("  r copies this day as Markdown · yr copies the week"),
         ctx.subtle(),
     ));
     rows
@@ -1460,7 +1544,7 @@ fn draw_objectives(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>
             ctx.muted(),
         ));
         rows.push(Row::text(
-            "N creates one · n adds key results",
+            ctx.chrome("N creates one · n adds key results"),
             ctx.subtle(),
         ));
     }
@@ -1545,7 +1629,7 @@ fn obj_row_line(
             let right = progress(obj.average_progress);
             let fixed = UnicodeWidthStr::width(chevron) + id.width() + 3;
             let budget = width.saturating_sub(fixed + spans_width(&right));
-            let title = truncate_width(&sanitize_terminal_inline(&obj.objective.title), budget);
+            let title = ctx.truncate(&sanitize_terminal_inline(&obj.objective.title), budget);
             let left = vec![
                 Span::styled(chevron, ctx.brand()),
                 Span::raw(" "),
@@ -1571,7 +1655,7 @@ fn obj_row_line(
             let (title, target) = if title.width() + target.width() <= budget {
                 (title, target)
             } else {
-                (truncate_width(&title, budget), String::new())
+                (ctx.truncate(&title, budget), String::new())
             };
             let left = vec![
                 Span::raw("   "),
@@ -1706,8 +1790,9 @@ fn draw_task_detail(
         let enter = if ctx.ascii { "Enter" } else { "⏎" };
         let read_rect = put_button(&mut pen, enter, "Read", ctx);
         out.hits.push(read_rect, HitTarget::InspectorSource);
-        if let Some(pid) = task.source_plugin.as_deref() {
-            let (glyph, name) = state.plugin_label(pid);
+        // Only registered apps get an Open App target (never `manual`).
+        if let Some(pid) = state.app_plugin_id(task.source_plugin.as_deref()) {
+            let (glyph, name) = state.plugin_label(&pid);
             let label = clean(&format!("{glyph} {name}"));
             if pen.room() > UnicodeWidthStr::width(label.as_str()) + 4 {
                 pen.space(1);
@@ -1830,7 +1915,7 @@ fn draw_task_detail(
                 .collect();
             rows.push(Row::blank());
             rows.push(Row::text(
-                "n adds a step · Space / click toggles",
+                ctx.chrome("n adds a step · Space / click toggles"),
                 ctx.subtle(),
             ));
             let spec = ListSpec {
@@ -1856,7 +1941,7 @@ fn draw_task_detail(
             if rows.is_empty() {
                 rows.push(Row::text("No log entries yet.", ctx.muted()));
                 rows.push(Row::text(
-                    "w logs work · K saves a checkpoint",
+                    ctx.chrome("w logs work · K saves a checkpoint"),
                     ctx.subtle(),
                 ));
             }
@@ -1954,13 +2039,13 @@ fn draw_context_detail(
                 }
                 rows.push(Row::blank());
                 rows.push(Row::text(
-                    "Enter read · o app · O url · c task · x dismiss",
+                    ctx.chrome("Enter read · o app · O url · c task · x dismiss"),
                     ctx.subtle(),
                 ));
             } else {
                 rows.push(Row::text("Nothing to triage.", ctx.muted()));
                 rows.push(Row::text(
-                    "R pulls fresh items · I captures one",
+                    ctx.chrome("R pulls fresh items · I captures one"),
                     ctx.subtle(),
                 ));
             }
@@ -2014,14 +2099,14 @@ fn draw_context_detail(
                     ctx.secondary(),
                 ));
                 rows.push(Row::text(
-                    "+/- moves a KR 5% · e sets it exactly",
+                    ctx.chrome("+/- moves a KR 5% · e sets it exactly"),
                     ctx.subtle(),
                 ));
             }
             None => {
                 rows.push(Row::text("Select an objective or key result.", ctx.muted()));
                 rows.push(Row::text(
-                    "N new objective · n new key result",
+                    ctx.chrome("N new objective · n new key result"),
                     ctx.subtle(),
                 ));
             }
@@ -2032,7 +2117,7 @@ fn draw_context_detail(
                 ctx.muted(),
             ));
             rows.push(Row::text(
-                "a adds a task · s starts · d completes",
+                ctx.chrome("a adds a task · s starts · d completes"),
                 ctx.subtle(),
             ));
         }
@@ -2188,12 +2273,31 @@ fn draw_status_line(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_
     let right_edge = area.right().saturating_sub(2);
     let max_width = right_edge.saturating_sub(left_end.saturating_add(2));
 
-    let items = hint_actions(state.scope());
+    let items = hint_actions(state.scope(), ctx.ascii);
+    let labels: Vec<String> = items
+        .iter()
+        .map(|(_, label, _)| ctx.chrome(label))
+        .collect();
     let full: Vec<HintItem<'_>> = items
         .iter()
-        .map(|(key, label, id)| (key.as_str(), *label, Some(*id)))
+        .zip(&labels)
+        .map(|((key, _, id), label)| (key.as_str(), label.as_str(), Some(*id)))
         .collect();
-    let sets: Vec<&[HintItem<'_>]> = match context_hints(state) {
+    // ASCII mode spells the arrow hints as `j/k`.
+    let fixed: Option<Vec<HintItem<'_>>> = context_hints(state).map(|fixed| {
+        fixed
+            .iter()
+            .map(|&(key, label, id)| {
+                let key = if ctx.ascii && key == "↑↓" {
+                    "j/k"
+                } else {
+                    key
+                };
+                (key, label, id)
+            })
+            .collect()
+    });
+    let sets: Vec<&[HintItem<'_>]> = match fixed.as_deref() {
         Some(fixed) => vec![fixed, &fixed[..fixed.len().min(2)]],
         None => [full.len(), 8, 6, 4, 2]
             .into_iter()
@@ -2231,7 +2335,7 @@ fn draw_toast(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>) {
     };
     let message = sanitize_terminal_inline(&toast.message);
     let max_w = usize::from(area.width.saturating_sub(6)).min(96);
-    let text = truncate_width(&format!(" {icon} {message} "), max_w);
+    let text = ctx.truncate(&format!(" {icon} {message} "), max_w);
     let w = u16::try_from(UnicodeWidthStr::width(text.as_str())).unwrap_or(0);
     let rect = Rect::new(
         area.right().saturating_sub(w.saturating_add(2)),
@@ -2480,6 +2584,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
             selected,
             creating,
             new_name,
+            new_cursor,
         } => {
             let buf = frame.buffer_mut();
             let height = modal_height(workspaces.len() + 1, 5, 8, 20);
@@ -2522,14 +2627,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
             );
             let last = row_at(inner, inner.height.saturating_sub(1));
             if *creating {
-                paint_input(
-                    buf,
-                    last,
-                    new_name,
-                    new_name.len(),
-                    "new workspace name",
-                    ctx,
-                );
+                paint_input(buf, last, new_name, *new_cursor, "new workspace name", ctx);
             } else {
                 Pen::new(buf, last).put("Each workspace is its own SQLite file", ctx.subtle());
             }
@@ -2537,8 +2635,9 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
         ModalState::Reader(reader) => {
             let spinner = state.spinner_frame;
             let buf = frame.buffer_mut();
-            let rect = draw_reader_modal(buf, area, reader, spinner, ctx, hits);
+            let (rect, scrollbar) = draw_reader_modal(buf, area, reader, spinner, ctx, hits);
             state.pane_rects.modal = rect;
+            state.pane_rects.reader_scrollbar = scrollbar;
         }
     }
 }
@@ -2550,7 +2649,7 @@ fn draw_reader_modal(
     spinner_frame: usize,
     ctx: &Ctx<'_>,
     hits: &mut HitMap<HitTarget>,
-) -> Rect {
+) -> (Rect, Option<ScrollbarGeom>) {
     let w = (area.width.saturating_mul(88) / 100)
         .clamp(50, 114)
         .min(area.width.saturating_sub(2));
@@ -2560,7 +2659,7 @@ fn draw_reader_modal(
     let box_title = format!("Reader{}{}", ctx.sep(), reader.item_id);
     let (outer, inner) = modal_box(buf, area, (w, h), &box_title, ctx, hits);
     if inner.width < 10 || inner.height < 6 {
-        return outer;
+        return (outer, None);
     }
 
     let width = usize::from(inner.width);
@@ -2575,18 +2674,18 @@ fn draw_reader_modal(
         }
     }
     if y < bottom.saturating_sub(2) {
-        let meta = truncate_width(&sanitize_terminal_inline(&reader.meta), width);
+        let meta = ctx.truncate(&sanitize_terminal_inline(&reader.meta), width);
         buf.set_stringn(inner.x, y, &meta, width, ctx.muted());
         y += 1;
     }
     if reader.loading && y < bottom.saturating_sub(2) {
         let spin = ctx.icons.spinner_frame(spinner_frame);
-        let msg = truncate_width(&format!("{spin} Loading full page…"), width);
+        let msg = ctx.truncate(&format!("{spin} Loading full page…"), width);
         buf.set_stringn(inner.x, y, &msg, width, ctx.brand());
         y += 1;
     } else if let Some(note) = reader.note.as_deref() {
         if y < bottom.saturating_sub(2) {
-            let msg = truncate_width(&sanitize_terminal_inline(note), width);
+            let msg = ctx.truncate(&sanitize_terminal_inline(note), width);
             buf.set_stringn(inner.x, y, &msg, width, ctx.subtle());
             y += 1;
         }
@@ -2600,28 +2699,64 @@ fn draw_reader_modal(
     // Reserve bottom row for clickable reader action buttons.
     let footer_y = bottom.saturating_sub(1);
     let body_h = footer_y.saturating_sub(y);
+    let mut scrollbar = None;
     if body_h > 0 {
         let body_rect = Rect::new(inner.x, y, inner.width, body_h);
         let md_width = body_rect.width.saturating_sub(2);
-        let html = ctx.theme.to_html_theme();
-        let clean_body = sanitize_terminal_text(&reader.body);
-        let rows: Vec<Row> = render_markdown(&clean_body, md_width, &html, false)
-            .into_iter()
-            .map(|line| Row { item: None, line })
+        // Markdown is parsed once per (width, theme, body); hover and spinner frames reuse it.
+        let key = (
+            md_width,
+            ctx.theme.theme_id.clone(),
+            body_hash(&reader.body),
+        );
+        if reader.rendered.key.as_ref() != Some(&key) {
+            let html = ctx.theme.to_html_theme();
+            let clean_body = sanitize_terminal_text(&reader.body);
+            reader.rendered = ReaderLines {
+                key: Some(key),
+                lines: render_markdown(&clean_body, md_width, &html, false),
+            };
+        }
+        let rows: Vec<Row> = reader
+            .rendered
+            .lines
+            .iter()
+            .map(|line| Row {
+                item: None,
+                line: line.clone(),
+            })
             .collect();
         let spec = ListSpec {
             selected: None,
             focused: true,
             offset: reader.scroll,
         };
-        let (offset, _) = paint_rows(buf, body_rect, &rows, spec, ctx, hits, |_| {
+        let (offset, geom) = paint_rows(buf, body_rect, &rows, spec, ctx, hits, |_| {
             HitTarget::ModalRow(0)
         });
         reader.scroll = offset;
+        scrollbar = geom;
     }
 
-    // Footer buttons.
-    let mut pen = Pen::new(buf, Rect::new(inner.x, footer_y, inner.width, 1));
+    // Footer: `[y Copy] [Esc Close]` are right-reserved so they never fall off a narrow
+    // terminal; the other buttons fill what is left.
+    let fixed: &[(&str, &str, ActionId)] = if inner.width >= 24 {
+        &[
+            ("y", "Copy", ActionId::YankContext),
+            ("Esc", "Close", ActionId::Back),
+        ]
+    } else {
+        &[("Esc", "Close", ActionId::Back)]
+    };
+    let fixed_w: u16 = fixed
+        .iter()
+        .map(|(key, label, _)| button_width(key, label) + 1)
+        .sum();
+    let fixed_x = inner.right().saturating_sub(fixed_w.saturating_sub(1));
+    let mut pen = Pen::new(
+        buf,
+        Rect::new(inner.x, footer_y, fixed_x.saturating_sub(inner.x), 1),
+    );
     let mut buttons: Vec<(&str, &str, ActionId)> = Vec::new();
     match reader.target {
         ReaderTarget::Inbox(_) => {
@@ -2638,17 +2773,33 @@ fn draw_reader_modal(
     if reader.source_url.is_some() {
         buttons.push(("O", "Browser", ActionId::OpenUrl));
     }
-    buttons.push(("y", "Copy", ActionId::YankContext));
-    buttons.push(("Esc", "Close", ActionId::Back));
 
     for (key, label, action) in buttons {
-        if pen.room() < key.len() + label.len() + 4 {
-            break;
+        if pen.room() < usize::from(button_width(key, label)) + 1 {
+            continue;
         }
         let rect = put_button(&mut pen, key, label, ctx);
         hits.push(rect, HitTarget::ReaderAction(action));
         pen.space(1);
     }
+    let mut pen = Pen::new(buf, Rect::new(fixed_x, footer_y, fixed_w, 1));
+    for (key, label, action) in fixed {
+        let rect = put_button(&mut pen, key, label, ctx);
+        hits.push(rect, HitTarget::ReaderAction(*action));
+        pen.space(1);
+    }
 
-    outer
+    (outer, scrollbar)
+}
+
+/// Cells a `[key label]` button occupies.
+fn button_width(key: &str, label: &str) -> u16 {
+    let w = UnicodeWidthStr::width(key) + UnicodeWidthStr::width(label) + 3;
+    u16::try_from(w).unwrap_or(u16::MAX)
+}
+
+fn body_hash(body: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
 }

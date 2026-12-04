@@ -54,6 +54,7 @@ unicode-width = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1"
+insta = "1.49"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 

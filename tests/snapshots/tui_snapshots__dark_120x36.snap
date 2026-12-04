@@ -1,0 +1,189 @@
+---
+source: tests/tui_snapshots.rs
+expression: "views(Look::Dark, w, h).text"
+---
+── Focus ──
+╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
+│─ WORKSTACK ────────────│━ Focus · Ddd <today> ──────────────────────────────────│─ Inspector · T-0004 ─────────────────│
+│ 1 ◎ Focus            7 │ ◷ Checked in 09:15 · 1 done today                    │ LIN-142 Fix board drag & drop flicker│
+│ 2 ▦ Board            8 │                                                      │ ◐ Started · P1 · due <today+1> · ~1h30m  │
+│ 3 ▤ Inbox            6 │▸◐ T-0004 P1 LIN-142 Fix… · due <today+1> · ~1h30m · 1/3  │ #tui #bug ^O-002                     │
+│ 4 ◷ Review             │   Due soon · Scheduled today · Started · ^O-002      │ [⏎ Read] [🔷 Linear] [URL]           │
+│ 5 ◆ Objectives       3 │ ◐ T-0001 P0 Plugin inbox p… · due today · ~2h · 2/3  │  Details  [Steps 1/3] [Log 1]        │
+│                        │   Due today · Started · ^O-001                       │  ▎ Bug                               │
+│─ APPS ─────────────────│ ○ T-0002 P1 Reply to Outloo… · overdue <today-1> · ~20m  │                                      │
+│ 6 📧 Outlook         2 │   Overdue                                            │  Board 뷰에서 카드를 드래그할 때     │
+│ 7 💬 Teams           1 │ ○ T-0012 P2 1:1 미팅 준비 — 커… · due <today+1> · ~30m   │  Windows Terminal에서 화면이         │
+│ 8 🔷 Linear          1 │   Due soon · Scheduled today · ^O-003                │  깜빡입니다.                         │
+│ 9 🟦 Atlassian       1 │ ○ T-0003 P2 Teams 공지: v0.1 베… · due <today+2> · ~30m  │                                      │
+│ · 🟣 Obsidian        1 │   Due soon · ^O-001                                  │  ▸ Repro                             │
+│ [R Pull]               │ ○ T-0005 P2 README 한/영 Q… · due <today+3> · ~1h · 0/2  │                                      │
+│                        │   P2 ready · ^O-001                                  │  1.  bitefoundry-workstack  →  2     │
+│                        │ ○ T-0007 P3 Obsidian 주간 회고 … · due <today+6> · ~25m  │     Board                            │
+│                        │   P3 ready · ^O-003                                  │  2. 카드를  Started  컬럼으로 드래그 │
+│                        │                                                      │  3. 마우스를 빠르게 움직이면 전체    │
+│                        │ BLOCKED · 1                                          │     redraw 발생                      │
+│                        │ ○ T-0006 P0 Cut v0.1.0 re… · due <today+4> · ~45m · 0/2  │                                      │
+│                        │   ⊘ waits on T-0001 · ^O-001                         │  ┌─ rust                             │
+│                        │                                                      │  │ // candidate fix: throttle        │
+│                        │                                                      │  │ redraws while dragging            │
+│                        │                                                      │  │ if drag.active &&                 │
+│                        │                                                      │  │ last_draw.elapsed() <             │
+│                        │                                                      │  │ Duration::from_millis(16) {       │
+│                        │                                                      │  │     return Ok(());                │
+│                        │                                                      │  │ }                                 │
+│                        │                                                      │  └─                                  │
+│                        │                                                      │                                      │
+│                        │                                                      │  Linear: LIN-142 ↗                   │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+╰────────────────────────────────────────────s Start · d Done · Enter Read · p Prio · x Drop · e Edit · n Step · a Add─╯
+── Board ──
+╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
+│─ WORKSTACK ────────────│━ Board ──────────────────────────────────────────────│─ Inspector · T-0006 ─────────────────│
+│ 1 ◎ Focus            7 │ ○ Open 6   │ ◐ Started 2│ ● Done 3   │ ⊘ Dropped 1   │ Cut v0.1.0 release & publish npm     │
+│ 2 ▦ Board            8 │▸T-0006 P0  │ T-0001 P0  │ T-0008 P1  │ T-0011 P3     │ packages                             │
+│ 3 ▤ Inbox            6 │ Cut v0.1.… │ Plugin in… │ Unify the… │ Legacy JSON … │ ○ Open · P0 · due <today+4> · ~45m       │
+│ 4 ◷ Review             │ T-0002 P1  │ T-0004 P1  │ T-0009 P1  │               │ #release ^O-001                      │
+│ 5 ◆ Objectives       3 │ Reply to … │ LIN-142 F… │ CI matrix… │               │ ⊘ waits on T-0001                    │
+│                        │ T-0003 P2  │            │ T-0010 P2  │               │  Details  [Steps 0/2] [Log 0]        │
+│─ APPS ─────────────────│ Teams 공…  │            │ FTS5 한국… │               │  ▎ Release checklist                 │
+│ 6 📧 Outlook         2 │ T-0005 P2  │            │            │               │                                      │
+│ 7 💬 Teams           1 │ README 한… │            │            │               │  ☐ Pull engine (T-0001) 완료 후 진행 │
+│ 8 🔷 Linear          1 │ T-0012 P2  │            │            │               │  ☐  cargo nextest run --all-targets  │
+│ 9 🟦 Atlassian       1 │ 1:1 미팅 … │            │            │               │  ☐ Tag & GitHub Release              │
+│ · 🟣 Obsidian        1 │ T-0007 P3  │            │            │               │  ☐ npm 패키지 6종 publish            │
+│ [R Pull]               │ Obsidian … │            │            │               │                                      │
+│                        │            │            │            │               │  ┌─ sh                               │
+│                        │            │            │            │               │  │ node scripts/sync-version.mjs     │
+│                        │            │            │            │               │  │ --check                           │
+│                        │            │            │            │               │  │ git tag v0.1.0 && git push origin │
+│                        │            │            │            │               │  │ v0.1.0                            │
+│                        │            │            │            │               │  └─                                  │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+│                        │            │            │            │               │                                      │
+╰────────────────────────────────────────s Start · d Done · Enter Read · p Prio · x Drop · e Edit · n Step · H/< Move←─╯
+── Inbox ──
+╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
+│─ WORKSTACK ────────────│━ Inbox ──────────────────────────────────────────────│─ Inspector ──────────────────────────│
+│ 1 ◎ Focus            7 │  All 6   📧 Outlook 2   💬 Teams 1   🔷 Linear 1     │ Re: Q4 OKR 리뷰 일정 조율            │
+│ 2 ▦ Board            8 │ Enter Read · c Task · l Link · o App · x Dismiss     │ 📧 Outlook · C-0001 · inbox          │
+│ 3 ▤ Inbox            6 │▸📧 Re: Q4 OKR 리뷰 일정 조율                         │ [⏎ Read] [o App] [O URL]             │
+│ 4 ◷ Review             │    C-0001 · Outlook · From 김지현 · 목요일 오후 3시  │                                      │
+│ 5 ◆ Objectives       3 │ 📧 Invoice approval needed: Figma seats (Dec)        │  From 김지현 · 목요일 오후 3시       │
+│                        │    C-0002 · Outlook · From Finance Ops · Please appr │  괜찮으신가요? 슬라이드 초안         │
+│─ APPS ─────────────────│ 💬 #release-train                                    │  첨부했습니다.                       │
+│ 6 📧 Outlook         2 │    C-0003 · Teams · 박서준: v0.1 freeze는 금요일 17: │                                      │
+│ 7 💬 Teams           1 │ 🔷 LIN-157 Inbox triage shortcut conflicts with sea… │  Enter read · o app · O url · c task │
+│ 8 🔷 Linear          1 │    C-0004 · Linear · Assigned to you · Emma Park · ` │                                      │
+│ 9 🟦 Atlassian       1 │ 🟣 주간 회고: 딥워크 블록 3개 이상 확보              │                                      │
+│ · 🟣 Obsidian        1 │    C-0005 · Obsidian · Daily Note · Daily/<today-1> │                                      │
+│ [R Pull]               │ 🟦 OPS-88 Rotate staging API credentials             │                                      │
+│                        │    C-0006 · Atlassian · Task · To Do · Priority High │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+╰───────────────────────────────────────c Task · l Link · Enter Read · o App · x Dismiss · f Filter · a Add · / Search─╯
+── Review ──
+╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
+│─ WORKSTACK ────────────│━ Review · <today> ────────────────────────────────│─ Inspector · T-0004 ─────────────────│
+│ 1 ◎ Focus            7 │ ‹ Prev  Ddd <today>  today   Next ›               │ LIN-142 Fix board drag & drop flicker│
+│ 2 ▦ Board            8 │ Dd  Dd  Dd▃ Dd▃ Dd▄1 Dd▇1 Dd▃1                       │ ◐ Started · P1 · due <today+1> · ~1h30m  │
+│ 3 ▤ Inbox            6 │ [C Check-in] [w Log] [K Checkpoint] [r Copy MD]      │ #tui #bug ^O-002                     │
+│ 4 ◷ Review             │                                                      │ [⏎ Read] [🔷 Linear] [URL]           │
+│ 5 ◆ Objectives       3 │ CHECK-IN  09:15                                      │  Details  [Steps 1/3] [Log 1]        │
+│                        │                                                      │  ▎ Bug                               │
+│─ APPS ─────────────────│ COMPLETED · 1                                        │                                      │
+│ 6 📧 Outlook         2 │   ● T-0009 P1 CI matrix: Windows / macOS / Linux     │  Board 뷰에서 카드를 드래그할 때     │
+│ 7 💬 Teams           1 │                                                      │  Windows Terminal에서 화면이         │
+│ 8 🔷 Linear          1 │ IN PROGRESS · 2                                      │  깜빡입니다.                         │
+│ 9 🟦 Atlassian       1 │   ◐ T-0001 P0 Plugin inbox pull 동시 실행 & 타임아웃 │                                      │
+│ · 🟣 Obsidian        1 │   ◐ T-0004 P1 LIN-142 Fix board drag & drop flicker  │  ▸ Repro                             │
+│ [R Pull]               │                                                      │                                      │
+│                        │ WORKLOG · 1h15m                                      │  1.  bitefoundry-workstack  →  2     │
+│                        │   ◷ Check-in 09:15                                   │     Board                            │
+│                        │   ◆ 1h15m Timeout + kill_on_drop 처리 T-0001         │  2. 카드를  Started  컬럼으로 드래그 │
+│                        │   ◆ T-0001 Pull engine 절반 완료 — 병렬 실행 & 타임  │  3. 마우스를 빠르게 움직이면 전체    │
+│                        │       ✓ JoinSet 기반 동시 pull 구현, Timeout 시 mute │     redraw 발생                      │
+│                        │       → 401 / 로그인 오류 친화 메시지, Inbox 뷰 플러 │                                      │
+│                        │       ⚠ Teams CLI 토큰 만료 시 오류 포맷 확인 필요   │  ┌─ rust                             │
+│                        │                                                      │  │ // candidate fix: throttle        │
+│                        │ THIS WEEK  <today-6> → <today>                             │  │ redraws while dragging            │
+│                        │   3 done · 8h30m logged · 5 check-ins                │  │ if drag.active &&                 │
+│                        │   r copies this day as Markdown · yr copies the week │  │ last_draw.elapsed() <             │
+│                        │                                                      │  │ Duration::from_millis(16) {       │
+│                        │                                                      │  │     return Ok(());                │
+│                        │                                                      │  │ }                                 │
+│                        │                                                      │  └─                                  │
+│                        │                                                      │                                      │
+│                        │                                                      │  Linear: LIN-142 ↗                   │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+╰───K Checkpoint · r Copy MD · a Add · / Search · u/Ctrl+Z Undo · R Pull · C Check-in · w Log · ? Help · q/Ctrl+C Quit─╯
+── Objectives ──
+╭─ WorkStack · demo  DEMO  · 1 Focus(7) · 2 Board · 3 Inbox(6) · 4 Review · 5 OKRs ─────────────── [T Theme] [? Help] ─╮
+│─ WORKSTACK ────────────│━ Objectives · <quarter> ───────────────────────────────│─ Inspector ──────────────────────────│
+│ 1 ◎ Focus            7 │▸▾ O-001 Ship BiteFoundry WorkS… ████░░  65%          │  Ship BiteFoundry WorkStack v0.1     │
+│ 2 ▦ Board            8 │    KR-01 Focus / Board / Inbox… █████░  85%  [-] [+] │  O-001 · <quarter> · active            │
+│ 3 ▤ Inbox            6 │    KR-02 Plugin inbox pull for… ████░░  70%  [-] [+] │  ████████░░░░ 65%                    │
+│ 4 ◷ Review             │    KR-03 README & 릴리스 노트 … ██░░░░  40%  [-] [+] │                                      │
+│ 5 ◆ Objectives       3 │      ◐ T-0001 P0 Plugin inbox pull 동시 실행 & 타…   │  KR-01 Focus / Board / Inbox / Revie │
+│                        │      ○ T-0006 P0 Cut v0.1.0 release & publish npm …  │    ███████░ 85% · 4 views            │
+│─ APPS ─────────────────│      ● T-0009 P1 CI matrix: Windows / macOS / Linux  │  KR-02 Plugin inbox pull for all Bit │
+│ 6 📧 Outlook         2 │      ○ T-0003 P2 Teams 공지: v0.1 베타 테스터 모집   │    ██████░░ 70% · 9/9 apps           │
+│ 7 💬 Teams           1 │      ○ T-0005 P2 README 한/영 Quick Start 작성       │  KR-03 README & 릴리스 노트 한/영 문 │
+│ 8 🔷 Linear          1 │      ● T-0010 P2 FTS5 한국어 검색 LIKE 폴백 검증     │    ███░░░░░ 40% · 2 docs             │
+│ 9 🟦 Atlassian       1 │ ▾ O-002 Unify Cross-App Termin… ███░░░  53%          │                                      │
+│ · 🟣 Obsidian        1 │    KR-04 공통 키맵 & 마우스 히… ████░░  60%  [-] [+] │  6 aligned tasks                     │
+│ [R Pull]               │    KR-05 Theme token parity ac… ███░░░  45%  [-] [+] │  +/- moves a KR 5% · e sets it exact │
+│                        │      ◐ T-0004 P1 LIN-142 Fix board drag & drop fli…  │                                      │
+│                        │      ● T-0008 P1 Unify theme tokens with bitefound…  │                                      │
+│                        │ ▾ O-003 Weekly Deep Work Rhythm ████░░  63%          │                                      │
+│                        │    KR-06 주 10시간 이상 딥워크… █████░  75%  [-] [+] │                                      │
+│                        │    KR-07 Daily check-in streak  █████░  80%  [-] [+] │                                      │
+│                        │    KR-08 금요일 주간 회고 작성  ██░░░░  35%  [-] [+] │                                      │
+│                        │      ○ T-0012 P2 1:1 미팅 준비 — 커리어 대화 아젠다  │                                      │
+│                        │      ○ T-0007 P3 Obsidian 주간 회고 템플릿 정리      │                                      │
+│                        │ ▾ Unaligned 1 active tasks without a goal            │                                      │
+│                        │      ○ T-0002 P1 Reply to Outlook thread: Q4 roadm…  │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+│                        │                                                      │                                      │
+╰───────────────────────────────────s Start · + KR +5% · d Done · - KR −5% · Enter Read · Space Fold · p Prio · x Drop─╯
