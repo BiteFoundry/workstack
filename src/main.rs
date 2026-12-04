@@ -75,7 +75,10 @@ fn main() -> ExitCode {
         let parsed = Cli::parse();
         let json = parsed.json;
         if let Err(err) = cli::run(parsed).await {
-            report_error(json, &err);
+            // The command already printed its own result (e.g. a JSON pull report).
+            if !err.is::<cli::AlreadyReported>() {
+                report_error(json, &err);
+            }
             failed_flag.store(true, Ordering::Relaxed);
         }
         Ok(())

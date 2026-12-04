@@ -100,23 +100,20 @@ pub fn build_http_router(
     harden_router(raw_http_router(store, config), serve_cfg)
 }
 
-/// Binds the hardened API on `host:port` and serves until `Ctrl+C` / `SIGTERM`.
+/// Binds the hardened API per `opts` and serves until `Ctrl+C` / `SIGTERM`.
 ///
-/// Loopback binds print a one-time generated Bearer token to stderr. Non-loopback binds are
-/// refused by `bitefoundry-serve` unless an explicit token is configured.
-pub async fn serve_http(store: WorkStore, config: AppConfig, host: &str, port: u16) -> Result<()> {
-    let opts = ServeOptions {
-        bind: host.to_string(),
-        port,
-        ..ServeOptions::loopback(port)
-    };
-    let bound = bind_and_serve(raw_http_router(store, config), &opts).await?;
+/// Without an explicit token, loopback binds print a one-time generated Bearer token to stderr.
+/// Non-loopback binds are refused by `bitefoundry-serve` unless an explicit token is configured.
+pub async fn serve_http(store: WorkStore, config: AppConfig, opts: &ServeOptions) -> Result<()> {
+    let bound = bind_and_serve(raw_http_router(store, config), opts).await?;
     eprintln!(
         "bitefoundry-workstack API listening on http://{}",
         bound.local_addr()
     );
-    if let Some(token) = bound.auth().token() {
-        eprintln!("bearer token: {token}");
+    if bound.auth().is_generated() {
+        if let Some(token) = bound.auth().token() {
+            eprintln!("bearer token: {token}");
+        }
     }
     Ok(bound.serve().await?)
 }
@@ -487,23 +484,28 @@ async fn inbox_content(
         return Err(ApiError::not_found(format!("inbox item '{id}' not found")));
     };
     let registry = PluginRegistry::load(&api.config, &user_plugins_dir());
+    let mut note = None;
     if let Some(status) = registry.get(&item.plugin_id) {
-        if status.installed
+        if status.enabled
+            && status.installed
             && PluginRegistry::read_item_command(&status.manifest, &item.source_ref).is_some()
         {
-            if let Ok(content) = read_plugin_item(
+            match read_plugin_item(
                 &status.manifest,
                 &item.source_ref,
                 DEFAULT_READ_TIMEOUT_SECS,
             )
             .await
             {
-                return Ok(Json(json!({
-                    "ok": true,
-                    "id": item.id,
-                    "source": "plugin",
-                    "content": content,
-                })));
+                Ok(content) => {
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "id": item.id,
+                        "source": "plugin",
+                        "content": content,
+                    })));
+                }
+                Err(err) => note = Some(format!("{err:#}")),
             }
         }
     }
@@ -512,6 +514,7 @@ async fn inbox_content(
         "id": item.id,
         "source": "summary",
         "content": item.summary,
+        "note": note,
     })))
 }
 
@@ -629,6 +632,13 @@ fn build_new_task(body: CreateTaskBody, today: NaiveDate) -> ApiResult<NewTask> 
 }
 
 fn build_task_patch(body: UpdateTaskBody, today: NaiveDate) -> ApiResult<TaskPatch> {
+    if body
+        .title
+        .as_deref()
+        .is_some_and(|title| title.trim().is_empty())
+    {
+        return Err(ApiError::bad_request("'title' must not be blank"));
+    }
     Ok(TaskPatch {
         title: non_blank(body.title),
         detail: body.detail,
@@ -745,7 +755,13 @@ fn read_err(err: anyhow::Error) -> ApiError {
 
 fn write_err(err: anyhow::Error) -> ApiError {
     let message = format!("{err:#}");
-    if message.contains("not found") {
+    // Database and disk failures (locked, I/O, disk full) are the server's, not the request's.
+    if err
+        .chain()
+        .any(|e| e.is::<rusqlite::Error>() || e.is::<std::io::Error>())
+    {
+        ApiError::internal(message)
+    } else if message.contains("not found") {
         ApiError::not_found(message)
     } else {
         ApiError::bad_request(message)
@@ -1258,6 +1274,86 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         let (status, _) = send(&router, get_req("/health")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn blank_title_patch_and_unknown_goal_are_client_errors() {
+        let (store, router) = test_router();
+        let id = store
+            .create_task(NewTask {
+                title: "Keep my title".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+
+        let (status, body) = send(
+            &router,
+            json_req(
+                "PATCH",
+                &format!("/api/v1/tasks/{id}"),
+                json!({ "title": "   " }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _) = send(
+            &router,
+            json_req(
+                "PATCH",
+                &format!("/api/v1/tasks/{id}"),
+                json!({ "objective_ids": ["O-999"] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(store.get_task(&id).unwrap().unwrap().title, "Keep my title");
+    }
+
+    #[test]
+    fn write_err_maps_storage_failures_to_500() {
+        let status = |err: anyhow::Error| write_err(err).into_response().status();
+        let locked = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".into()),
+        );
+        assert_eq!(
+            status(anyhow::Error::new(locked).context("failed to save task")),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(anyhow::Error::new(std::io::Error::other("disk full"))),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(anyhow::anyhow!("task T-0404 not found")),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(anyhow::anyhow!("task title must not be empty")),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn allowed_origin_passes_the_hardened_router() {
+        let store = WorkStore::open_in_memory().unwrap();
+        let opts = ServeOptions {
+            token: Some("test-secret".to_string()),
+            allowed_origins: vec!["http://localhost:5173".to_string()],
+            ..ServeOptions::loopback(DEFAULT_PORT)
+        };
+        let (_, cfg) = HardenedServeConfig::from_options(&opts).unwrap();
+        let router = build_http_router(store, AppConfig::default(), &cfg);
+        let web = Request::builder()
+            .uri("/api/v1/tasks")
+            .header(header::HOST, "127.0.0.1:8795")
+            .header(header::ORIGIN, "http://localhost:5173")
+            .header(header::AUTHORIZATION, "Bearer test-secret")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = send(&router, web).await;
         assert_eq!(status, StatusCode::OK);
     }
 

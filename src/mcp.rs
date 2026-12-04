@@ -294,12 +294,26 @@ impl WorkstackMcpHandler {
         args.reject_unknown(&["plugin_id"])?;
         let plugin_id = args.optional_str("plugin_id")?;
         let mut registry = PluginRegistry::load(&self.config, &user_plugins_dir());
+        if let Some(id) = plugin_id.as_deref() {
+            if registry.get(id).is_none() {
+                return Err(not_found("plugin", id));
+            }
+        }
         let reports = pull_all_into_store(&mut registry, &self.store, plugin_id.as_deref()).await;
+        let failed: Vec<&str> = reports
+            .iter()
+            .filter(|report| !report.is_ok())
+            .map(|report| report.plugin_id.as_str())
+            .collect();
+        let targeted_failure =
+            plugin_id.is_some() && reports.iter().any(|r| r.error.is_some() && !r.muted);
         let counts = self.store.inbox_counts_by_plugin().map_err(store_err)?;
-        structured(&json!({
+        Ok(structured(&json!({
             "reports": to_json(&reports)?,
+            "failed": failed,
             "inbox_counts": counts,
-        }))
+        }))?
+        .with_error(targeted_failure))
     }
 
     fn ensure_task(&self, id: &str) -> Result<(), McpError> {
@@ -339,9 +353,14 @@ pub fn mcp_config(read_only: bool) -> McpServerConfig {
 }
 
 /// Runs the WorkStack MCP server over stdin/stdout until EOF.
-pub async fn run_mcp(store: WorkStore, config: AppConfig, read_only: bool) -> Result<()> {
+pub async fn run_mcp(
+    store: WorkStore,
+    config: AppConfig,
+    read_only: bool,
+    max_output_chars: usize,
+) -> Result<()> {
     Ok(run_stdio(
-        mcp_config(read_only),
+        mcp_config(read_only).with_max_output_chars(max_output_chars),
         WorkstackMcpHandler::new(store, config),
     )
     .await?)
@@ -986,6 +1005,27 @@ mod tests {
             h.call_tool("nope", json!({})).await.unwrap_err(),
             McpError::UnknownTool(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn inbox_pull_rejects_unknown_plugins_and_lists_failures() {
+        let h = handler();
+        let unknown = h
+            .call_tool("inbox_pull", json!({ "plugin_id": "nope" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(unknown, McpError::Coded { ref code, .. } if code == "not_found"));
+
+        let mut config = AppConfig::default();
+        config.set_plugin_enabled("outlook", false);
+        let h = WorkstackMcpHandler::new(WorkStore::open_in_memory().unwrap(), config);
+        let out = h
+            .call_tool("inbox_pull", json!({ "plugin_id": "outlook" }))
+            .await
+            .unwrap();
+        assert_eq!(content(&out)["failed"], json!(["outlook"]));
+        // A disabled plugin is an expected (muted) outcome, not a tool error.
+        assert!(!out.is_error);
     }
 
     #[tokio::test]
