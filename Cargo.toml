@@ -1,6 +1,6 @@
 [package]
 name = "workstack-cli"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Work App Multiplexer & personal execution hub for knowledge work — Focus, Board, Unified Plugin Inbox, Review, OKRs, CLI, TUI, HTTP API & MCP"
 license = "MIT"
