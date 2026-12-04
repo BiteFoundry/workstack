@@ -2,23 +2,22 @@
 source: tests/tui_snapshots.rs
 expression: screen
 ---
-╭─ Reader · C-0007 ──────────────────────────────────────────────────╮
-│ Quarterly planning notes                                           │
-│ 📧 Outlook · C-0007 · inbox · snapshot-ref                         │
-│ Outlook isn't installed on PATH; showing saved preview             │
-│ ────────────────────────────────────────────────────────────────── │
-│  ▎ Agenda                                                          │
-│                                                                    │
-│  • Review OKRs                                                     │
-│  • Plan the v0.2 release                                           │
-│                                                                    │
-│  See the doc ↗.                                                    │
-│                                                                    │
-│                                                                    │
-│                                                                    │
-│                                                                    │
-│                                                                    │
-│                                                                    │
-│                                                                    │
-│ [c Task] [x Dismiss] [o Open App]             [y Copy] [Esc Close] │
-╰────────────────────────────────────────────────────────────────────╯
+▎ Reader · C-0007                                                 Esc
+
+  Quarterly planning notes
+  ● Outlook · C-0007 · inbox · snapshot-ref
+  Outlook isn't installed on PATH; showing saved preview
+  ──────────────────────────────────────────────────────────────────
+    ▎ Agenda
+
+    • Review OKRs
+    • Plan the v0.2 release
+
+    See the doc ↗.
+
+
+
+
+
+
+   c Task   x Dismiss   o Open App               y Copy   Esc Close

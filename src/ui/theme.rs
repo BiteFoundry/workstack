@@ -268,6 +268,230 @@ impl Theme {
         };
         self.fg(color)
     }
+
+    /// True when tonal background surfaces can separate panes without hard box-drawing lines.
+    pub fn supports_tonal_surfaces(&self) -> bool {
+        let t = self.styles.tokens();
+        !t.no_color && !t.ansi16_only
+    }
+
+    /// Calibrated subtle surface fill for the sidebar rail and inspector drawer.
+    ///
+    /// On opaque themes (`tokyo-night`, `catppuccin`, …) uses the theme's `bg_sidebar`;
+    /// on hybrid transparent presets (`editorial-dark`/`editorial-light`), lays down a soft
+    /// tinted surface while `bg_canvas` stays transparent for terminal Acrylic.
+    pub fn sidebar_bg(&self) -> Color {
+        let t = self.styles.tokens();
+        if !self.supports_tonal_surfaces() {
+            Color::Reset
+        } else if t.bg_sidebar != Color::Reset {
+            t.bg_sidebar
+        } else if t.is_light {
+            Color::Rgb(243, 244, 247)
+        } else {
+            Color::Rgb(22, 24, 29)
+        }
+    }
+
+    /// Calibrated surface fill for the flat top header bar and bottom status bar.
+    pub fn bar_bg(&self) -> Color {
+        let t = self.styles.tokens();
+        if !self.supports_tonal_surfaces() {
+            Color::Reset
+        } else if t.bg_header != Color::Reset {
+            t.bg_header
+        } else if t.is_light {
+            Color::Rgb(236, 238, 243)
+        } else {
+            Color::Rgb(28, 30, 37)
+        }
+    }
+
+    /// Calibrated surface fill for floating modals, action pills, and toast cards.
+    pub fn elevated_bg(&self) -> Color {
+        let t = self.styles.tokens();
+        if !self.supports_tonal_surfaces() {
+            Color::Reset
+        } else if t.bg_elevated != Color::Reset {
+            t.bg_elevated
+        } else if t.is_light {
+            Color::Rgb(246, 247, 250)
+        } else {
+            Color::Rgb(35, 38, 46)
+        }
+    }
+
+    pub fn surface_sidebar(&self) -> Style {
+        let t = self.styles.tokens();
+        if t.no_color {
+            Style::default()
+        } else {
+            Style::default().bg(self.sidebar_bg()).fg(t.fg_primary)
+        }
+    }
+
+    pub fn surface_bar(&self) -> Style {
+        let t = self.styles.tokens();
+        if t.no_color {
+            Style::default()
+        } else {
+            Style::default().bg(self.bar_bg()).fg(t.fg_primary)
+        }
+    }
+
+    pub fn surface_elevated(&self) -> Style {
+        let t = self.styles.tokens();
+        if t.no_color {
+            Style::default()
+        } else {
+            Style::default().bg(self.elevated_bg()).fg(t.fg_primary)
+        }
+    }
+
+    /// Subtle raised surface pill (replaces `[key label]` ASCII brackets).
+    pub fn pill_surface(&self, hovered: bool) -> Style {
+        let t = self.styles.tokens();
+        if t.no_color {
+            return if hovered {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default().add_modifier(Modifier::UNDERLINED)
+            };
+        }
+        if hovered {
+            self.brand_pill(true)
+        } else if self.supports_tonal_surfaces() {
+            Style::default().fg(t.fg_primary).bg(self.elevated_bg())
+        } else {
+            Style::default().fg(t.fg_primary).bg(t.bg_selected)
+        }
+    }
+
+    /// Keycap style inside a surface pill or flat status bar.
+    pub fn keycap_pill(&self, hovered: bool) -> Style {
+        let t = self.styles.tokens();
+        if t.no_color {
+            return Style::default().add_modifier(if hovered {
+                Modifier::REVERSED | Modifier::BOLD
+            } else {
+                Modifier::BOLD
+            });
+        }
+        if hovered {
+            self.brand_pill(true)
+        } else if self.supports_tonal_surfaces() {
+            Style::default()
+                .fg(self.brand())
+                .bg(self.elevated_bg())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.brand())
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    /// Muted foreground painted over a surface pill background.
+    pub fn pill_label(&self, hovered: bool) -> Style {
+        let t = self.styles.tokens();
+        if t.no_color {
+            return if hovered {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+        }
+        if hovered {
+            self.brand_pill(true)
+        } else if self.supports_tonal_surfaces() {
+            Style::default().fg(t.fg_secondary).bg(self.elevated_bg())
+        } else {
+            Style::default().fg(t.fg_secondary)
+        }
+    }
+
+    /// Softened backdrop scrim `(fg, bg)` painted over underlying cells when a modal floats above.
+    pub fn scrim_colors(&self) -> Option<(Color, Color)> {
+        let t = self.styles.tokens();
+        if !self.supports_tonal_surfaces() {
+            return None;
+        }
+        if t.is_light {
+            Some((Color::Rgb(168, 172, 180), Color::Rgb(224, 226, 232)))
+        } else {
+            Some((Color::Rgb(62, 66, 76), Color::Rgb(13, 14, 18)))
+        }
+    }
+
+    /// Curated muted brand dot colour for each BiteFoundry app (replaces jarring OS colour emojis
+    /// in sidebar/chip chrome with crisp monochrome-aligned coloured dots).
+    pub fn app_dot_color(&self, plugin_id: &str) -> Color {
+        let t = self.styles.tokens();
+        if t.no_color {
+            return Color::Reset;
+        }
+        let light = t.is_light;
+        match plugin_id {
+            "outlook" => {
+                if light {
+                    Color::Rgb(2, 132, 199)
+                } else {
+                    Color::Rgb(56, 189, 248)
+                }
+            }
+            "teams" => {
+                if light {
+                    Color::Rgb(79, 70, 229)
+                } else {
+                    Color::Rgb(129, 140, 248)
+                }
+            }
+            "linear" => {
+                if light {
+                    Color::Rgb(124, 58, 237)
+                } else {
+                    Color::Rgb(167, 139, 250)
+                }
+            }
+            "atlassian" => {
+                if light {
+                    Color::Rgb(37, 99, 235)
+                } else {
+                    Color::Rgb(96, 165, 250)
+                }
+            }
+            "obsidian" => {
+                if light {
+                    Color::Rgb(147, 51, 234)
+                } else {
+                    Color::Rgb(192, 132, 252)
+                }
+            }
+            "notion" => t.fg_secondary,
+            "gdocs" => {
+                if light {
+                    Color::Rgb(29, 78, 216)
+                } else {
+                    Color::Rgb(96, 165, 250)
+                }
+            }
+            "onenote" => {
+                if light {
+                    Color::Rgb(126, 34, 206)
+                } else {
+                    Color::Rgb(216, 180, 254)
+                }
+            }
+            "sharepoint" => {
+                if light {
+                    Color::Rgb(13, 148, 136)
+                } else {
+                    Color::Rgb(45, 212, 191)
+                }
+            }
+            _ => self.brand(),
+        }
+    }
 }
 
 /// Status glyph for task rows (`○ ◐ ● ⊘`, or ASCII `[ ] [~] [x] [-]`).

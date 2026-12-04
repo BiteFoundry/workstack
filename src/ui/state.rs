@@ -11,7 +11,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{anyhow, Result};
 use bitefoundry_runtime::{is_openable_url, sanitize_terminal_inline};
 use bitefoundry_theme::{discover_app_themes, ThemePickerLayout, ThemePickerState};
-use bitefoundry_tui_chrome::{ConfirmSpec, IconSet, LeaderState, ToastQueue};
+use bitefoundry_tui_chrome::{
+    ConfirmSpec, IconSet, LeaderState, PaletteEntry, PaletteState, ToastQueue,
+};
 use bitefoundry_tui_mouse::{
     encode_osc52_auto, ClickTracker, DragDropState, DragSelectionState, HitMap, HoverState,
     LinkHitMap, PaneDividerDrag, ScrollbarDrag, ScrollbarGeom,
@@ -33,7 +35,7 @@ use crate::models::{
 };
 use crate::plugins::{PluginRegistry, PluginStatus, PullReport};
 use crate::storage::WorkStore;
-use crate::ui::actions::{ActionId, ActionScope};
+use crate::ui::actions::{ActionId, ActionScope, WORKSTACK_ACTIONS};
 use crate::ui::theme::Theme;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 24;
@@ -275,11 +277,17 @@ pub enum ModalState {
         spec: ConfirmSpec,
         target: DeleteTarget,
     },
+    CommandPalette {
+        state: Box<PaletteState>,
+        actions: Vec<ActionId>,
+    },
     Reader(Box<ReaderState>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameButton {
+    Palette,
+    Inspector,
     Theme,
     Help,
 }
@@ -427,6 +435,9 @@ pub struct AppState {
     pub active_view: ActiveView,
     pub pane_focus: PaneFocus,
     pub inspector_tab: InspectorTab,
+    /// Explicit Inspector visibility (`None` = auto: visible on Focus/Inbox/Review/OKRs,
+    /// collapsed on Board so the 4 Kanban columns stay wide).
+    pub inspector_open: Option<bool>,
     pub zoomed: bool,
     pub sidebar_width: u16,
     pub inspector_width: u16,
@@ -524,6 +535,7 @@ impl AppState {
             active_view: ActiveView::Focus,
             pane_focus: PaneFocus::Main,
             inspector_tab: InspectorTab::Details,
+            inspector_open: None,
             zoomed: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
@@ -948,6 +960,24 @@ impl AppState {
         self.selection.clear();
         let _ = self.dnd.cancel();
         self.sync_inspector();
+    }
+
+    /// Whether the Inspector drawer is open for the current view (ignoring terminal width).
+    pub fn inspector_enabled(&self) -> bool {
+        self.inspector_open
+            .unwrap_or(self.active_view != ActiveView::Board)
+    }
+
+    /// Toggles the Inspector drawer (`i` key / clickable pill).
+    pub fn toggle_inspector(&mut self) {
+        let next = !self.inspector_enabled();
+        self.inspector_open = Some(next);
+        if !next && self.pane_focus == PaneFocus::Inspector {
+            if self.detail_editing {
+                self.commit_detail_edit();
+            }
+            self.pane_focus = PaneFocus::Main;
+        }
     }
 
     /// `Tab` / `Shift+Tab`. The Inspector is always reachable: on narrow terminals it takes
@@ -1618,6 +1648,59 @@ impl AppState {
         });
     }
 
+    /// Opens the fuzzy `Ctrl+K` Command Palette populated from [`WORKSTACK_ACTIONS`].
+    pub fn open_command_palette(&mut self) {
+        let scope = self.scope();
+        let mut entries = Vec::new();
+        let mut actions = Vec::new();
+        let mut seen: HashSet<(ActionId, &'static str)> = HashSet::new();
+        for desc in WORKSTACK_ACTIONS {
+            if matches!(
+                desc.id,
+                ActionId::CommandPalette
+                    | ActionId::MoveDown
+                    | ActionId::MoveUp
+                    | ActionId::PageDown
+                    | ActionId::PageUp
+                    | ActionId::Back
+                    | ActionId::LaunchApp(_)
+            ) {
+                continue;
+            }
+            if !seen.insert((desc.id, desc.label)) {
+                continue;
+            }
+            let in_scope = desc.scopes.is_empty() || desc.scopes.contains(&scope);
+            let shortcut = if desc.leader.is_some() {
+                desc.keys.join(" ")
+            } else {
+                desc.keys
+                    .iter()
+                    .copied()
+                    .filter(|k| !self.ascii || k.is_ascii())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            };
+            let priority = if in_scope {
+                100 - i32::from(desc.priority.min(99))
+            } else {
+                -i32::from(desc.priority)
+            };
+            entries.push(
+                PaletteEntry::new(desc.label, shortcut)
+                    .with_detail(desc.group)
+                    .with_priority(priority),
+            );
+            actions.push(desc.id);
+        }
+        let palette =
+            PaletteState::new("Commands", entries).with_placeholder("Type a command or shortcut…");
+        self.modal = Some(ModalState::CommandPalette {
+            state: Box::new(palette),
+            actions,
+        });
+    }
+
     pub fn search_hits(&mut self, query: &str) -> Vec<SearchHit> {
         if query.trim().is_empty() {
             return Vec::new();
@@ -1913,6 +1996,7 @@ impl AppState {
         self.detail_draft = detail.task.detail.clone();
         self.detail_cursor = self.detail_draft.len();
         self.detail_editing = true;
+        self.inspector_open = Some(true);
         self.pane_focus = PaneFocus::Inspector;
         self.inspector_tab = InspectorTab::Details;
     }
@@ -2100,9 +2184,10 @@ impl AppState {
     /// `Enter` / double-click on an inbox item: opens the in-app Reader overlay immediately
     /// with the cached summary, then enriches with `read_item` in the background if available.
     pub fn open_inbox_reader(&mut self, item: &InboxItem) {
-        let (glyph, app_name) = self.plugin_label(&item.plugin_id);
+        let (_, app_name) = self.plugin_label(&item.plugin_id);
+        let dot = if self.ascii { "*" } else { "●" };
         let mut meta_parts = vec![
-            format!("{glyph} {app_name}"),
+            format!("{dot} {app_name}"),
             item.id.clone(),
             item.status.as_str().to_string(),
         ];
@@ -2168,8 +2253,9 @@ impl AppState {
             meta_parts.push(format!("due {due}"));
         }
         if let Some(pid) = task.source_plugin.as_deref() {
-            let (glyph, name) = self.plugin_label(pid);
-            meta_parts.push(format!("{glyph} {name}"));
+            let (_, name) = self.plugin_label(pid);
+            let dot = if self.ascii { "*" } else { "●" };
+            meta_parts.push(format!("{dot} {name}"));
         }
         let meta = meta_parts.join(self.sep());
 
