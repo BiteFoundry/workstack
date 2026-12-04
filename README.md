@@ -160,7 +160,8 @@ rm -rf ~/.local/share/bitefoundry-workstack                             # Linux
 ### Custom plugins (OneNote example)
 
 Drop a TOML manifest into the config directory's `plugins/` folder. A file whose `id` matches a
-built-in replaces it — for example a OneNote setup with a longer pull timeout, saved as
+built-in replaces it — for example OneNote (`onenote pages` requires a section key, so the
+built-in manifest omits `[inbox]` until you configure your section), saved as
 `%APPDATA%\bitefoundry-workstack\plugins\onenote.toml` (Linux:
 `~/.config/bitefoundry-workstack/plugins/onenote.toml`):
 
@@ -176,7 +177,7 @@ bin = "onenote"
 command = ["onenote"]
 
 [inbox]
-command = ["onenote", "pages", "--json"]
+command = ["onenote", "pages", "<section-key>", "--json"]
 parser = "onenote"
 timeout_secs = 60
 read_item = ["onenote", "read", "{source_ref}"]

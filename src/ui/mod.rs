@@ -224,6 +224,7 @@ mod tests {
                 source_url: Some("https://example.com/doc".into()),
                 title: "Read inside ws first".into(),
                 summary: "Cached preview text".into(),
+                activity: None,
             }])
             .expect("insert inbox item");
         state.reload_all();

@@ -318,7 +318,7 @@ pub async fn read_plugin_item(
 }
 
 /// Normalizes plugin `read_item` stdout (Markdown, plain text, or JSON envelope) into clean,
-/// terminal-safe text bounded to [`MAX_READ_BYTES`].
+/// terminal-safe text bounded to `MAX_READ_BYTES`.
 pub fn extract_readable_content(raw: &str) -> Result<String> {
     let trimmed = strip_bom(raw).trim();
     if trimmed.is_empty() {
@@ -711,6 +711,7 @@ struct Entry {
     title: String,
     summary: String,
     url: Option<String>,
+    activity: Option<String>,
 }
 
 impl Entry {
@@ -730,6 +731,7 @@ impl Entry {
                 .map(|summary| strip_html(&summary))
                 .unwrap_or_default(),
             url: link(row, GENERIC_URL_KEYS),
+            activity: None,
         }
     }
 
@@ -751,6 +753,10 @@ impl Entry {
             title = clip(&source_ref, MAX_TITLE_CHARS);
         }
         let summary = clip(&one_line(&self.summary), MAX_SUMMARY_CHARS);
+        let activity = self
+            .activity
+            .map(|raw| clip(&one_line(&raw), MAX_TITLE_CHARS))
+            .filter(|raw| !raw.is_empty());
         Some(PulledInboxItem {
             plugin_id: plugin_id.to_string(),
             source_ref,
@@ -761,6 +767,7 @@ impl Entry {
                 summary
             },
             title,
+            activity,
         })
     }
 }
@@ -964,6 +971,7 @@ fn teams_row(row: &Value) -> Option<Entry> {
         preview,
     ]);
     entry.url = link(row, &["webUrl", "web_url", "url", "link", "deepLink"]).or(entry.url);
+    entry.activity = text(row, &["last_msg_id", "lastMessage.id", "last_message.id"]).or(when);
     Some(entry)
 }
 
@@ -1028,6 +1036,7 @@ fn linear_row(row: &Value) -> Option<Entry> {
         &["subject_url", "issue.url", "issue_url", "issueUrl", "url"],
     )
     .or(entry.url);
+    entry.activity = text(row, &["id"]).or(when);
     Some(entry)
 }
 
@@ -1143,6 +1152,7 @@ fn obsidian_row(row: &Value) -> Option<Entry> {
         title: body.to_string(),
         summary: join_parts([location, due, tags_text(row)]),
         url: link(row, &["url", "uri", "link"]),
+        activity: None,
     })
 }
 
