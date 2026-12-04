@@ -57,6 +57,7 @@ pub const WRAPPER_KEYS: &[&str] = &[
     "results",
     "value",
     "documents",
+    "docs",
 ];
 
 /// Keys that mark a bare object as a single item rather than an envelope.
@@ -853,7 +854,8 @@ fn outlook_row(row: &Value) -> Option<Entry> {
     Some(entry)
 }
 
-/// Teams chats: `topic`, `unreadCount`, `lastMessage{from, body|preview, createdDateTime}`.
+/// Teams chats: sibling `teams chats --json` rows (`conv_key`, `last_msg_*`) or Graph-style
+/// `topic`, `unreadCount`, `lastMessage{from, body|preview, createdDateTime}`.
 fn teams_row(row: &Value) -> Option<Entry> {
     let unread = int(
         row,
@@ -871,12 +873,25 @@ fn teams_row(row: &Value) -> Option<Entry> {
         return None;
     }
     let mut entry = Entry::generic(row);
-    if let Some(id) = text(row, &["id", "chatId", "chat_id", "threadId", "thread_id"]) {
+    // `conv_key` (`chat:<id>` / `chan:<team>:<channel>`) is what `teams read` resolves first.
+    if let Some(id) = text(
+        row,
+        &[
+            "conv_key",
+            "target.chat_id",
+            "id",
+            "chatId",
+            "chat_id",
+            "threadId",
+            "thread_id",
+        ],
+    ) {
         entry.source_ref = id;
     }
     let sender = text(
         row,
         &[
+            "last_msg_author",
             "lastMessage.from.user.displayName",
             "lastMessage.from.displayName",
             "lastMessage.from.name",
@@ -895,6 +910,7 @@ fn teams_row(row: &Value) -> Option<Entry> {
     let preview = text(
         row,
         &[
+            "last_msg_preview",
             "lastMessage.preview",
             "lastMessage.body.content",
             "lastMessage.content",
@@ -913,6 +929,7 @@ fn teams_row(row: &Value) -> Option<Entry> {
     let when = text(
         row,
         &[
+            "last_updated_at",
             "lastMessage.createdDateTime",
             "lastMessagePreview.createdDateTime",
             "last_message.created_at",
@@ -950,8 +967,8 @@ fn teams_row(row: &Value) -> Option<Entry> {
     Some(entry)
 }
 
-/// Linear inbox notifications (`type`, `readAt`, `actor`, `issue{identifier,title,url,state}`)
-/// or plain issues.
+/// Linear inbox notifications (sibling `notification_type`, `issue_*`, `subject_*` rows or
+/// GraphQL-style `type`, `readAt`, `actor`, `issue{identifier,title,url,state}`) or plain issues.
 fn linear_row(row: &Value) -> Option<Entry> {
     if present(row, &["readAt", "read_at", "archivedAt", "archived_at"])
         || flag(row, &["read", "isRead", "is_read"]) == Some(true)
@@ -968,7 +985,17 @@ fn linear_row(row: &Value) -> Option<Entry> {
             "identifier",
         ],
     );
-    let issue_title = text(row, &["issue.title", "issue_title", "issueTitle", "title"]);
+    let issue_title = text(
+        row,
+        &[
+            "issue.title",
+            "issue_title",
+            "issueTitle",
+            "title",
+            "subject_title",
+            "project_name",
+        ],
+    );
     if let Some(reference) = identifier.clone().or_else(|| text(row, &["id"])) {
         entry.source_ref = reference;
     }
@@ -978,7 +1005,8 @@ fn linear_row(row: &Value) -> Option<Entry> {
         (Some(id), None) => id,
         (None, None) => std::mem::take(&mut entry.title),
     };
-    let kind = text(row, &["type", "kind", "reason"]).map(|kind| humanize_event(&kind));
+    let kind = text(row, &["notification_type", "type", "kind", "reason"])
+        .map(|kind| humanize_event(&kind));
     let actor = text(
         row,
         &[
@@ -995,7 +1023,11 @@ fn linear_row(row: &Value) -> Option<Entry> {
     );
     let when = text(row, &["createdAt", "created_at", "updatedAt", "updated_at"]);
     entry.summary = join_parts([kind, actor, state, when.as_deref().map(short_time)]);
-    entry.url = link(row, &["issue.url", "issue_url", "issueUrl", "url"]).or(entry.url);
+    entry.url = link(
+        row,
+        &["subject_url", "issue.url", "issue_url", "issueUrl", "url"],
+    )
+    .or(entry.url);
     Some(entry)
 }
 
@@ -1006,6 +1038,7 @@ fn atlassian_row(row: &Value) -> Option<Entry> {
         &[
             "fields.status.statusCategory.key",
             "status.statusCategory.key",
+            "status.category",
             "statusCategory",
             "status_category",
         ],
@@ -1086,7 +1119,13 @@ fn obsidian_row(row: &Value) -> Option<Entry> {
     );
     let line = int(
         row,
-        &["line", "line_number", "lineNumber", "position.start.line"],
+        &[
+            "line_no",
+            "line",
+            "line_number",
+            "lineNumber",
+            "position.start.line",
+        ],
     );
     let source_ref =
         text(row, &["id", "uid", "block_id", "blockId"]).unwrap_or_else(|| match &path {
@@ -1170,12 +1209,16 @@ fn notion_title(row: &Value) -> Option<String> {
         })
 }
 
-/// Google Docs / Drive files: `name`, `mimeType`, `webViewLink`, `modifiedTime`.
+/// Google Docs / Drive files: sibling `gdocs list --json` rows (`doc_id`, `owners: [String]`) or
+/// Drive-style `name`, `mimeType`, `webViewLink`, `modifiedTime`.
 fn gdocs_row(row: &Value) -> Option<Entry> {
     if flag(row, &["trashed", "explicitlyTrashed"]) == Some(true) {
         return None;
     }
     let mut entry = Entry::generic(row);
+    if let Some(id) = text(row, &["doc_id", "id"]) {
+        entry.source_ref = id;
+    }
     if let Some(name) = text(row, &["name", "title"]) {
         entry.title = name;
     }
@@ -1187,6 +1230,7 @@ fn gdocs_row(row: &Value) -> Option<Entry> {
             "last_modifying_user",
             "modified_by",
             "owners.0.displayName",
+            "owners.0",
             "owner",
         ],
     );
@@ -1229,9 +1273,15 @@ fn gdocs_kind(mime: &str) -> Option<String> {
     Some(kind.to_string())
 }
 
-/// OneNote pages: `title`, `parentNotebook` / `parentSection`, `links.oneNoteWebUrl.href`.
+/// OneNote pages: sibling `onenote pages --json` rows (`page_key`, `notebook_name`,
+/// `section_name`, `preview_text`) or Graph-style `title`, `parentNotebook` / `parentSection`,
+/// `links.oneNoteWebUrl.href`.
 fn onenote_row(row: &Value) -> Option<Entry> {
     let mut entry = Entry::generic(row);
+    // `page_key` (`<scope>|<id>`) keeps group / site pages resolvable by `onenote read`.
+    if let Some(key) = text(row, &["page_key", "id"]) {
+        entry.source_ref = key;
+    }
     let notebook = text(
         row,
         &[
@@ -1258,6 +1308,7 @@ fn onenote_row(row: &Value) -> Option<Entry> {
         row,
         &[
             "lastModifiedDateTime",
+            "last_modified_at",
             "last_modified",
             "lastModified",
             "modified",
@@ -1265,7 +1316,8 @@ fn onenote_row(row: &Value) -> Option<Entry> {
         ],
     )
     .map(|when| format!("edited {}", short_time(&when)));
-    entry.summary = join_parts([location, edited]);
+    let preview = text(row, &["preview_text"]);
+    entry.summary = join_parts([location, edited, preview]);
     entry.url = link(
         row,
         &[
@@ -1297,6 +1349,7 @@ fn sharepoint_row(row: &Value) -> Option<Entry> {
             "owner.user.displayName",
             "owner.group.displayName",
             "owner.displayName",
+            "owner_name",
             "owner",
             "lastModifiedBy.user.displayName",
         ],

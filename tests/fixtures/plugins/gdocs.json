@@ -1,0 +1,26 @@
+{
+  "docs": [
+    {
+      "doc_id": "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF",
+      "title": "Q4 OKR draft",
+      "mime_type": "application/vnd.google-apps.document",
+      "modified_time": "2026-12-03T02:10:00.000Z",
+      "parent_id": "0BxFolderQ4Planning",
+      "web_view_link": "https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEF/edit?usp=drivesdk",
+      "owners": [
+        "Kim Jihyun"
+      ],
+      "starred": true
+    },
+    {
+      "doc_id": "1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210zyxwVU",
+      "title": "Meeting notes 12/02",
+      "mime_type": "application/vnd.google-apps.document",
+      "web_view_link": "https://docs.google.com/document/d/1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210zyxwVU/edit?usp=drivesdk",
+      "owners": [
+        "alex.park@example.com"
+      ],
+      "starred": false
+    }
+  ]
+}

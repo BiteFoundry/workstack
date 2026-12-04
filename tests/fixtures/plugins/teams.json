@@ -1,0 +1,67 @@
+{
+  "chats": [
+    {
+      "conv_key": "chat:19:release-sync-4f2a@thread.v2",
+      "target": {
+        "target_type": "chat",
+        "chat_id": "19:release-sync-4f2a@thread.v2"
+      },
+      "kind": "group",
+      "team_id": null,
+      "team_name": null,
+      "title": "Release sync",
+      "topic": "Release sync",
+      "unread_count": 3,
+      "last_read_at": "2026-12-03T07:55:00Z",
+      "last_msg_id": "1764748800000",
+      "last_msg_author": "Alex Park",
+      "last_msg_preview": "Beta notice & timeline are in the channel doc",
+      "last_updated_at": "2026-12-03T09:00:00Z",
+      "pinned": true,
+      "peer_user_id": null,
+      "web_url": "https://teams.microsoft.com/l/chat/19%3Arelease-sync-4f2a%40thread.v2/0?tenantId=00000000-0000-0000-0000-000000000000"
+    },
+    {
+      "conv_key": "chat:19:8a1f-mina_2b7c-alex@unq.gbl.spaces",
+      "target": {
+        "target_type": "chat",
+        "chat_id": "19:8a1f-mina_2b7c-alex@unq.gbl.spaces"
+      },
+      "kind": "oneOnOne",
+      "team_id": null,
+      "team_name": null,
+      "title": "Mina Choi",
+      "topic": null,
+      "unread_count": 1,
+      "last_read_at": null,
+      "last_msg_id": "1764750600000",
+      "last_msg_author": "Mina Choi",
+      "last_msg_preview": "ping — can you review the spec?",
+      "last_updated_at": "2026-12-03T09:30:00Z",
+      "pinned": false,
+      "peer_user_id": "8a1f0c2e-5d7b-4a39-b1e6-9f2c4d8a7e10",
+      "web_url": null
+    },
+    {
+      "conv_key": "chat:19:quiet-room-77@thread.v2",
+      "target": {
+        "target_type": "chat",
+        "chat_id": "19:quiet-room-77@thread.v2"
+      },
+      "kind": "meeting",
+      "team_id": null,
+      "team_name": null,
+      "title": "Weekly 1:1",
+      "topic": "Weekly 1:1",
+      "unread_count": 0,
+      "last_read_at": "2026-12-02T10:00:00Z",
+      "last_msg_id": "1764669600000",
+      "last_msg_author": "Alex Park",
+      "last_msg_preview": "thanks!",
+      "last_updated_at": "2026-12-02T10:00:00Z",
+      "pinned": false,
+      "peer_user_id": null,
+      "web_url": null
+    }
+  ]
+}

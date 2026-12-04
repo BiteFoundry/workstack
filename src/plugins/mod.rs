@@ -39,7 +39,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::AppConfig;
+use crate::{config::AppConfig, storage::MANUAL_PLUGIN_ID};
 
 /// Placeholder substituted with an inbox item's `source_ref` in `open_item` commands.
 pub const SOURCE_REF_PLACEHOLDER: &str = "{source_ref}";
@@ -369,7 +369,11 @@ struct BuiltinSpec {
     bin: &'static str,
     description: &'static str,
     tui: &'static [&'static str],
+    /// Built-ins leave this `None`: WorkStack opens built-in apps through their interactive TUI
+    /// (`tui_command`), and their per-item commands (`outlook read`, `teams read`, …) print and
+    /// exit, so using them as a TUI handoff would only flash the screen.
     open_item: Option<&'static [&'static str]>,
+    /// Empty means no default pull (`inbox: None`); a drop-in manifest can still add one.
     inbox: &'static [&'static str],
     read_item: Option<&'static [&'static str]>,
     parser: &'static str,
@@ -390,7 +394,7 @@ impl BuiltinSpec {
                 command: owned(self.tui),
                 open_item: self.open_item.map(owned),
             },
-            inbox: Some(PluginInboxConfig {
+            inbox: (!self.inbox.is_empty()).then(|| PluginInboxConfig {
                 command: owned(self.inbox),
                 parser: self.parser.to_string(),
                 timeout_secs: None,
@@ -410,8 +414,8 @@ const BUILTINS: [BuiltinSpec; 9] = [
         bin: "outlook",
         description: "Unread Outlook mail",
         tui: &["outlook"],
-        open_item: Some(&["outlook", "read", SOURCE_REF_PLACEHOLDER]),
-        inbox: &["outlook", "mail", "--unread", "--json"],
+        open_item: None,
+        inbox: &["outlook", "mail", "--unread", "--json", "--full"],
         read_item: Some(&["outlook", "read", SOURCE_REF_PLACEHOLDER, "--cached"]),
         parser: "outlook",
     },
@@ -424,7 +428,7 @@ const BUILTINS: [BuiltinSpec; 9] = [
         bin: "teams",
         description: "Unread Teams chats",
         tui: &["teams"],
-        open_item: Some(&["teams", "read", SOURCE_REF_PLACEHOLDER]),
+        open_item: None,
         inbox: &["teams", "chats", "--json"],
         read_item: Some(&[
             "teams",
@@ -445,8 +449,8 @@ const BUILTINS: [BuiltinSpec; 9] = [
         bin: "linear",
         description: "Unread Linear inbox notifications",
         tui: &["linear"],
-        open_item: Some(&["linear", "issues", "get", SOURCE_REF_PLACEHOLDER]),
-        inbox: &["linear", "inbox", "--json"],
+        open_item: None,
+        inbox: &["linear", "inbox", "--refresh", "--unread", "--json"],
         read_item: Some(&[
             "linear",
             "issues",
@@ -466,8 +470,8 @@ const BUILTINS: [BuiltinSpec; 9] = [
         bin: "atlassian",
         description: "Open Jira issues assigned to you",
         tui: &["atlassian"],
-        open_item: Some(&["atlassian", "view", SOURCE_REF_PLACEHOLDER]),
-        inbox: &["atlassian", "issues", "--json"],
+        open_item: None,
+        inbox: &["atlassian", "issues", "--mine", "--json"],
         read_item: Some(&["atlassian", "view", SOURCE_REF_PLACEHOLDER]),
         parser: "atlassian",
     },
@@ -481,7 +485,7 @@ const BUILTINS: [BuiltinSpec; 9] = [
         description: "Open checklist tasks from your vault",
         tui: &["bitefoundry-obsidian"],
         open_item: None,
-        inbox: &["bitefoundry-obsidian", "tasks", "--json"],
+        inbox: &["bitefoundry-obsidian", "tasks", "--open", "--json"],
         read_item: Some(&[
             "bitefoundry-obsidian",
             "notes",
@@ -535,8 +539,11 @@ const BUILTINS: [BuiltinSpec; 9] = [
         description: "Recent OneNote pages",
         tui: &["onenote"],
         open_item: None,
-        inbox: &["onenote", "pages", "--json"],
-        read_item: Some(&["onenote", "read", SOURCE_REF_PLACEHOLDER]),
+        // `onenote pages` requires a section, so there is no default pull. Add a drop-in
+        // `onenote.toml` with e.g. `command = ["onenote", "pages", "Work/Meetings", "--cached",
+        // "--json"]` and `read_item = ["onenote", "read", "{source_ref}", "--cached"]`.
+        inbox: &[],
+        read_item: None,
         parser: "onenote",
     },
     BuiltinSpec {
@@ -599,6 +606,9 @@ impl ManifestFile {
                 self.id
             )
         })?;
+        if id == MANUAL_PLUGIN_ID {
+            bail!("plugin `id` `{MANUAL_PLUGIN_ID}` is reserved for manually captured inbox items");
+        }
         let name = non_empty(self.name).unwrap_or_else(|| id.clone());
         let bin = non_empty(self.bin).unwrap_or_else(|| id.clone());
         let ascii = [non_empty(self.ascii), Some(name.clone()), Some(id.clone())]
@@ -877,22 +887,32 @@ mod tests {
             ("📧", "M", "#0078D4")
         );
         assert_eq!(outlook.tui.command, vec!["outlook"]);
-        assert_eq!(
-            outlook.tui.open_item,
-            Some(vec![
-                "outlook".to_string(),
-                "read".into(),
-                "{source_ref}".into()
-            ])
-        );
         let inbox = outlook.inbox.unwrap();
-        assert_eq!(inbox.command, vec!["outlook", "mail", "--unread", "--json"]);
+        assert_eq!(
+            inbox.command,
+            vec!["outlook", "mail", "--unread", "--json", "--full"]
+        );
         assert_eq!(inbox.parser, "outlook");
+        assert_eq!(
+            builtin("linear").inbox.unwrap().command,
+            vec!["linear", "inbox", "--refresh", "--unread", "--json"]
+        );
+        assert_eq!(
+            builtin("atlassian").inbox.unwrap().command,
+            vec!["atlassian", "issues", "--mine", "--json"]
+        );
+        assert_eq!(
+            builtin("obsidian").inbox.unwrap().command,
+            vec!["bitefoundry-obsidian", "tasks", "--open", "--json"]
+        );
 
-        let obsidian = builtin("obsidian");
-        assert_eq!(obsidian.bin, "bitefoundry-obsidian");
-        assert!(obsidian.tui.open_item.is_none());
-        assert_eq!(builtin("onenote").ascii, "1");
+        assert_eq!(builtin("obsidian").bin, "bitefoundry-obsidian");
+        let onenote = builtin("onenote");
+        assert_eq!(onenote.ascii, "1");
+        assert!(
+            onenote.inbox.is_none(),
+            "`onenote pages` needs a section, so no default pull"
+        );
         assert_eq!(
             builtin("notion").inbox.unwrap().command,
             vec!["notion", "pages", "list", "--json"]
@@ -900,28 +920,27 @@ mod tests {
         for manifest in &manifests {
             assert!(is_hex_color(&manifest.accent), "{}", manifest.id);
             assert_eq!(manifest.ascii.chars().count(), 1, "{}", manifest.id);
-            assert_eq!(manifest.inbox.as_ref().unwrap().parser, manifest.id);
+            assert!(manifest.tui.open_item.is_none(), "{}", manifest.id);
+            if let Some(inbox) = &manifest.inbox {
+                assert_eq!(inbox.parser, manifest.id);
+            }
         }
     }
 
     #[test]
     fn open_item_substitutes_source_ref_safely() {
-        let outlook = builtin("outlook");
-        let (program, args) = PluginRegistry::open_item_command(&outlook, "  AAMkAGI2=  ").unwrap();
-        assert!(
-            program.to_ascii_lowercase().contains("outlook"),
-            "{program}"
-        );
-        assert_eq!(args, vec!["read", "AAMkAGI2="]);
+        let custom = parse_manifest_toml(
+            "id = \"mail\"\n[tui]\nopen_item = [\"mail\", \"--tui\", \"{source_ref}\"]",
+        )
+        .unwrap();
+        let (program, args) = PluginRegistry::open_item_command(&custom, "  AAMkAGI2=  ").unwrap();
+        assert!(program.to_ascii_lowercase().contains("mail"), "{program}");
+        assert_eq!(args, vec!["--tui", "AAMkAGI2="]);
 
-        let (_, linear_args) =
-            PluginRegistry::open_item_command(&builtin("linear"), "LIN-142").unwrap();
-        assert_eq!(linear_args, vec!["issues", "get", "LIN-142"]);
-
-        assert!(PluginRegistry::open_item_command(&builtin("obsidian"), "Daily.md").is_none());
-        assert!(PluginRegistry::open_item_command(&outlook, "").is_none());
-        assert!(PluginRegistry::open_item_command(&outlook, "--delete-all").is_none());
-        assert!(PluginRegistry::open_item_command(&outlook, "id\u{1b}[2J").is_none());
+        assert!(PluginRegistry::open_item_command(&builtin("outlook"), "AAMk").is_none());
+        assert!(PluginRegistry::open_item_command(&custom, "").is_none());
+        assert!(PluginRegistry::open_item_command(&custom, "--delete-all").is_none());
+        assert!(PluginRegistry::open_item_command(&custom, "id\u{1b}[2J").is_none());
     }
 
     #[test]
@@ -950,6 +969,7 @@ mod tests {
         );
 
         assert!(PluginRegistry::read_item_command(&builtin("sharepoint"), "drv-1").is_none());
+        assert!(PluginRegistry::read_item_command(&builtin("onenote"), "me|p-1").is_none());
     }
 
     #[test]
@@ -1054,6 +1074,8 @@ parser = "notion"
 
         assert!(parse_manifest_toml("name = \"no id\"").is_err());
         assert!(parse_manifest_toml("id = \"x\"\n[inbox]\ncommand = []").is_err());
+        let reserved = parse_manifest_toml("id = \" Manual \"").unwrap_err();
+        assert!(format!("{reserved:#}").contains("reserved"), "{reserved:#}");
         let minimal = parse_manifest_toml("id = \"todoist\"").unwrap();
         assert_eq!(minimal.bin, "todoist");
         assert_eq!(minimal.tui.command, vec!["todoist"]);

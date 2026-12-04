@@ -1,0 +1,88 @@
+{
+  "folder": "AAMkAGI2TG93AAA=",
+  "messages": [
+    {
+      "id": "AAMkAGI2THVSAAA=",
+      "internet_message_id": "<CAF1q2w3e4r5@mail.example.com>",
+      "conversation_id": "AAQkAGI2TG93Cv1=",
+      "folder_id": "AAMkAGI2TG93AAA=",
+      "subject": "Q4 roadmap review",
+      "from": {
+        "name": "Kim Jihyun",
+        "address": "jihyun.kim@example.com"
+      },
+      "to_recipients": [
+        {
+          "name": "Alex Park",
+          "address": "alex.park@example.com"
+        }
+      ],
+      "cc_recipients": [],
+      "bcc_recipients": [],
+      "reply_to": [],
+      "received_at": "2026-12-03T08:30:00Z",
+      "sent_at": "2026-12-03T08:29:41Z",
+      "is_read": false,
+      "is_draft": false,
+      "flagged": false,
+      "importance": "normal",
+      "inference_classification": "focused",
+      "has_attachments": true,
+      "body_loaded": true,
+      "preview": "Can we meet Thursday to walk through the Q4 roadmap? Draft attached.",
+      "body_html": "<html><body><p>Can we meet Thursday to walk through the Q4 roadmap?</p><p>Draft attached.</p></body></html>",
+      "body_plain": "Can we meet Thursday to walk through the Q4 roadmap?\n\nDraft attached.",
+      "attachments": [
+        {
+          "id": "AAMkAGI2ATT1",
+          "name": "roadmap-q4.pdf",
+          "content_type": "application/pdf",
+          "size": 182344,
+          "is_inline": false,
+          "content_id": null,
+          "content_cached": false
+        }
+      ],
+      "meeting_request": null,
+      "web_link": "https://outlook.office365.com/owa/?ItemID=AAMkAGI2THVSAAA%3D&exvsurl=1&viewmodel=ReadMessageItem"
+    },
+    {
+      "id": "AAMkAGI2THVTAAA=",
+      "internet_message_id": "<20261203091200.4821@build.example.com>",
+      "conversation_id": "AAQkAGI2TG93Cv2=",
+      "folder_id": "AAMkAGI2TG93AAA=",
+      "subject": "",
+      "from": {
+        "name": null,
+        "address": "noreply@build.example.com"
+      },
+      "to_recipients": [
+        {
+          "name": "Alex Park",
+          "address": "alex.park@example.com"
+        }
+      ],
+      "cc_recipients": [],
+      "bcc_recipients": [],
+      "reply_to": [],
+      "received_at": "2026-12-03T09:12:00Z",
+      "sent_at": "2026-12-03T09:12:00Z",
+      "is_read": false,
+      "is_draft": false,
+      "flagged": true,
+      "importance": "high",
+      "inference_classification": "other",
+      "has_attachments": false,
+      "body_loaded": false,
+      "preview": "Nightly build #4821 failed on windows-x64.",
+      "body_html": "",
+      "body_plain": "",
+      "attachments": [],
+      "meeting_request": null,
+      "web_link": "https://outlook.office365.com/owa/?ItemID=AAMkAGI2THVTAAA%3D&exvsurl=1&viewmodel=ReadMessageItem"
+    }
+  ],
+  "returned": 2,
+  "has_more": false,
+  "next_cursor": null
+}
