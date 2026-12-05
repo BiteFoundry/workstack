@@ -266,10 +266,15 @@ struct Out {
 }
 
 impl Out {
-    fn from_state(state: &AppState) -> Self {
+    /// Reuses last frame's hit maps (cleared) so their allocations survive across frames.
+    fn from_state(state: &mut AppState) -> Self {
+        let mut hits = std::mem::take(&mut state.hits);
+        hits.clear();
+        let mut links = std::mem::take(&mut state.links);
+        links.clear();
         Self {
-            hits: HitMap::new(),
-            links: LinkHitMap::new(),
+            hits,
+            links,
             rects: PaneRects::default(),
             focus_offset: state.focus_offset,
             board_offset: state.board_offset,

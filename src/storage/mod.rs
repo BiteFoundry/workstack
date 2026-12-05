@@ -167,7 +167,7 @@ CREATE TABLE IF NOT EXISTS inbox_items (
 CREATE INDEX IF NOT EXISTS idx_inbox_items_status ON inbox_items(status, plugin_id);
 ";
 
-const MIGRATIONS: &[(i64, MigrationFn)] = &[(1, migrate_v1), (2, migrate_v2)];
+const MIGRATIONS: &[(i64, MigrationFn)] = &[(1, migrate_v1), (2, migrate_v2), (3, migrate_v3)];
 
 fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(SCHEMA_V1)?;
@@ -177,6 +177,7 @@ fn migrate_v1(tx: &Transaction<'_>) -> Result<()> {
 /// Schema v2: `id_counters` (the highest id ever issued per prefix, so deleted ids are never
 /// handed out again), the nullable `inbox_items.activity` column, and a one-time sweep of
 /// untriaged Teams rows still keyed by the legacy web URL (refs are now `chat:` / `chan:`).
+/// Their `search_fts` rows go when `migrate_v3` rebuilds the index.
 fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS id_counters (
@@ -202,9 +203,24 @@ fn migrate_v2(tx: &Transaction<'_>) -> Result<()> {
     )?;
     for id in legacy_teams {
         tx.execute("DELETE FROM inbox_items WHERE id = ?1", params![id])?;
-        fts_delete(tx, SEARCH_KIND_INBOX, &id)?;
     }
     Ok(())
+}
+
+/// Schema v3: `search_fts_rowid` maps every indexed entity to its `search_fts` rowid, so index
+/// updates and deletes go by rowid instead of scanning the unindexed key columns. The index is
+/// rebuilt once so every row has a mapped rowid.
+fn migrate_v3(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS search_fts_rowid (
+             entity_kind TEXT NOT NULL,
+             entity_id TEXT NOT NULL,
+             fts_rowid INTEGER PRIMARY KEY,
+             UNIQUE(entity_kind, entity_id)
+         );",
+    )?;
+    ensure_fts5_table(tx, SEARCH_TABLE, SEARCH_COLUMNS, None, None)?;
+    rebuild_search_index_in(tx)
 }
 
 /// Workspace database handle. Cheap to clone (the underlying pool is shared).
@@ -258,6 +274,12 @@ impl WorkStore {
     }
 
     fn ensure_search_index(&self) -> Result<()> {
+        let indexed: i64 = self.read(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM search_fts", [], |r| r.get(0))?)
+        })?;
+        if indexed > 0 {
+            return Ok(());
+        }
         self.write(|tx| {
             let indexed: i64 = tx.query_row("SELECT COUNT(*) FROM search_fts", [], |r| r.get(0))?;
             if indexed > 0 {
@@ -1825,18 +1847,31 @@ fn update_inbox_status(
 // -------------------------------------------------------------------------------------------
 
 fn fts_delete(conn: &Connection, kind: &str, id: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM search_fts WHERE entity_kind = ?1 AND entity_id = ?2",
-        params![kind, id],
-    )?;
+    let rowid: Option<i64> = conn
+        .query_row(
+            "DELETE FROM search_fts_rowid WHERE entity_kind = ?1 AND entity_id = ?2 \
+             RETURNING fts_rowid",
+            params![kind, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(rowid) = rowid {
+        conn.execute("DELETE FROM search_fts WHERE rowid = ?1", params![rowid])?;
+    }
     Ok(())
 }
 
 fn fts_put(conn: &Connection, kind: &str, id: &str, title: &str, body: &str) -> Result<()> {
     fts_delete(conn, kind, id)?;
+    let rowid: i64 = conn.query_row(
+        "INSERT INTO search_fts_rowid (entity_kind, entity_id) VALUES (?1, ?2) RETURNING fts_rowid",
+        params![kind, id],
+        |r| r.get(0),
+    )?;
     conn.execute(
-        "INSERT INTO search_fts (entity_kind, entity_id, title, body) VALUES (?1, ?2, ?3, ?4)",
-        params![kind, id, title, body],
+        "INSERT INTO search_fts (rowid, entity_kind, entity_id, title, body) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![rowid, kind, id, title, body],
     )?;
     Ok(())
 }
@@ -1924,7 +1959,7 @@ fn index_inbox(conn: &Connection, id: &str) -> Result<()> {
 }
 
 fn rebuild_search_index_in(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM search_fts", params![])?;
+    conn.execute_batch("DELETE FROM search_fts; DELETE FROM search_fts_rowid;")?;
     let ids = |sql: &str| query_vec(conn, sql, params![], |r| r.get::<_, String>(0));
     for id in ids("SELECT id FROM tasks")? {
         index_task(conn, &id)?;
@@ -2657,7 +2692,12 @@ mod tests {
                     params![id, source_ref, status, now],
                 )
                 .unwrap();
-                index_inbox(&conn, id).unwrap();
+                conn.execute(
+                    "INSERT INTO search_fts (entity_kind, entity_id, title, body) \
+                     VALUES ('inbox', ?1, ?1, 'teams\n' || ?2)",
+                    params![id, source_ref],
+                )
+                .unwrap();
             }
         }
 
@@ -2692,6 +2732,59 @@ mod tests {
         assert_eq!(quick_task(&s, "After upgrade").id, "T-0006");
         let item = s.add_manual_inbox("Manual", "", None).unwrap();
         assert_eq!(item.id, "C-0004");
+    }
+
+    #[test]
+    fn migration_v3_maps_search_rowids_and_keeps_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        let queries = ["release", "Q3", "outlook", "notes", "회의"];
+        let (task_id, before) = {
+            let s = WorkStore::open(&path).unwrap();
+            let task = quick_task(&s, "Release checklist");
+            s.add_subtask(&task.id, "Write release notes").unwrap();
+            quick_task(&s, "주간 회의 준비");
+            let obj = s.create_objective("2026-Q3", "Ship the release").unwrap();
+            s.add_key_result(&obj.id, "Release notes published", "1")
+                .unwrap();
+            s.upsert_plugin_inbox_items(&[pulled("outlook", "m1", "Release review")])
+                .unwrap();
+            s.add_worklog("2026-07-01", Some(&task.id), Some(30), "Drafted notes")
+                .unwrap();
+            // The on-disk v2 shape: the same tables and search_fts rows, without the rowid map.
+            s.write(|tx| {
+                tx.execute_batch("DROP TABLE search_fts_rowid; PRAGMA user_version = 2;")?;
+                Ok(())
+            })
+            .unwrap();
+            let hits: Vec<Vec<SearchHit>> =
+                queries.iter().map(|q| s.search(q, 50).unwrap()).collect();
+            (task.id, hits)
+        };
+
+        let s = WorkStore::open(&path).unwrap();
+        let (version, mapped, indexed): (i64, i64, i64) = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT (SELECT user_version FROM pragma_user_version), \
+                     (SELECT COUNT(*) FROM search_fts_rowid r \
+                      JOIN search_fts f ON f.rowid = r.fts_rowid), \
+                     (SELECT COUNT(*) FROM search_fts)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(version, 3);
+        assert_eq!(mapped, indexed);
+        for (query, hits) in queries.iter().zip(&before) {
+            assert!(!hits.is_empty(), "{query} matches seeded rows");
+            assert_eq!(&s.search(query, 50).unwrap(), hits, "results for {query}");
+        }
+
+        // Deletes after the upgrade find the migrated row by its mapped rowid.
+        assert!(s.delete_task(&task_id).unwrap());
+        assert!(s.search("checklist", 50).unwrap().is_empty());
     }
 
     #[test]
