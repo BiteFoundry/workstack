@@ -10,10 +10,11 @@ use bitefoundry_html::{render_markdown, windowed_single_line_input};
 use bitefoundry_runtime::{sanitize_terminal_inline, sanitize_terminal_text};
 use bitefoundry_theme::draw_theme_picker_layout;
 use bitefoundry_tui_chrome::{
-    centered_modal_rect, clear_box_area, draw_rounded_frame, paint_vertical_divider,
+    apply_backdrop_scrim, centered_modal_rect, clear_box_area, draw_elevated_card,
+    draw_surface_pill, paint_vertical_divider, pill_display_width,
     render_confirm_modal_with_layout, render_help_modal, render_which_key_for_leader,
-    selection_offset, truncate_width_ascii, wrap_plain_text, FrameHeader, FrameHint, FrameStyles,
-    FrameTab, HelpModalConfig, IconSet, ToastLevel,
+    selection_offset, truncate_width_ascii, wrap_plain_text, FrameStyles, HelpModalConfig, IconSet,
+    ToastLevel,
 };
 use bitefoundry_tui_mouse::{
     render_drag_drop_overlay, render_scrollbar, render_selection_highlight, HitMap, LinkHitMap,
@@ -506,8 +507,8 @@ fn draw_top_bar(
         return Rect::ZERO;
     }
     let bar = row_at(area, 0);
-    let bar_bg = ctx.theme.bar_bg();
-    buf.set_style(bar, ctx.theme.surface_bar());
+    let bar_bg = ctx.theme.bar_surface_bg();
+    buf.set_style(bar, ctx.theme.surface_bar_style());
 
     // Measure right-aligned surface pills first so left content never collides.
     let palette_open = matches!(state.modal, Some(ModalState::CommandPalette { .. }));
@@ -560,7 +561,7 @@ fn draw_top_bar(
     let ws_name = sanitize_terminal_inline(&state.workspace);
     let ws_chip = format!(" {} ", ctx.truncate(&ws_name, 14));
     if pen.room() > UnicodeWidthStr::width(ws_chip.as_str()) {
-        pen.put(&ws_chip, ctx.theme.pill_surface(false));
+        pen.put(&ws_chip, ctx.theme.surface_pill_style(false));
     }
     if state.demo && pen.room() >= 7 {
         pen.space(1);
@@ -690,10 +691,10 @@ fn draw_body(buf: &mut Buffer, body: Rect, state: &AppState, ctx: &Ctx<'_>, out:
     // Tonal surface fills before painting content: sidebar & inspector sit on a subtle tinted
     // surface while the main canvas keeps transparent Acrylic inheritance on editorial themes.
     if layout.sidebar.width > 0 {
-        buf.set_style(layout.sidebar, ctx.theme.surface_sidebar());
+        buf.set_style(layout.sidebar, ctx.theme.surface_sidebar_style());
     }
     if layout.inspector.width > 0 {
-        buf.set_style(layout.inspector, ctx.theme.surface_sidebar());
+        buf.set_style(layout.inspector, ctx.theme.surface_sidebar_style());
     }
     let active_divider = state.divider_drag.active_id();
     let show_hairlines = !ctx.theme.supports_tonal_surfaces() || ctx.ascii;
@@ -834,42 +835,22 @@ fn put_right(buf: &mut Buffer, row: Rect, text: &str, style: Style) {
 
 /// Width of a surface pill (` key label ` on tonal terminals, `[key label]` on NO_COLOR/ASCII).
 fn pill_width(key: &str, label: &str) -> u16 {
-    let w = UnicodeWidthStr::width(key) + UnicodeWidthStr::width(label) + 3;
-    u16::try_from(w).unwrap_or(u16::MAX)
+    pill_display_width(key, label)
 }
 
 /// Surface pill (` key label ` on tonal surfaces; `[key label]` under ASCII/NO_COLOR).
 fn put_pill(pen: &mut Pen<'_>, key: &str, label: &str, active: bool, ctx: &Ctx<'_>) -> Rect {
-    let w = pill_width(key, label);
+    if !pen.live {
+        return Rect::ZERO;
+    }
+    let w = pill_display_width(key, label);
     let probe = Rect::new(pen.x, pen.y, w, 1);
     let hovered = ctx.hovered(probe);
-    let start = pen.x;
-    let brackets = ctx.ascii || !ctx.theme.supports_tonal_surfaces();
-    if active {
-        let style = ctx.theme.brand_pill(hovered);
-        pen.put(&format!(" {key} {label} "), style);
-    } else if hovered {
-        let text = if brackets {
-            format!("[{key} {label}]")
-        } else {
-            format!(" {key} {label} ")
-        };
-        pen.put(&text, ctx.theme.pill_surface(true));
-    } else if brackets {
-        pen.put("[", ctx.fs.rule);
-        pen.put(key, ctx.fs.keycap);
-        pen.put(" ", Style::default());
-        pen.put(label, ctx.fs.body);
-        pen.put("]", ctx.fs.rule);
-    } else {
-        let bg = ctx.theme.pill_surface(false);
-        pen.put(" ", bg);
-        pen.put(key, ctx.theme.keycap_pill(false));
-        pen.put(" ", bg);
-        pen.put(label, ctx.theme.pill_label(false));
-        pen.put(" ", bg);
-    }
-    Rect::new(start, pen.y, pen.x.saturating_sub(start), 1)
+    let rect = draw_surface_pill(
+        pen.buf, pen.x, pen.y, pen.right, key, label, active, hovered, &ctx.fs,
+    );
+    pen.x = pen.x.saturating_add(rect.width).min(pen.right);
+    rect
 }
 
 /// Action button rendered as a surface pill (replaces `[key label]` brackets).
@@ -877,7 +858,7 @@ fn put_button(pen: &mut Pen<'_>, key: &str, label: &str, ctx: &Ctx<'_>) -> Rect 
     put_pill(pen, key, label, false, ctx)
 }
 
-/// Plain text pill (no keycap) rendered on `surface_elevated` (e.g. app or URL chip).
+/// Plain text pill (no keycap) rendered on `pill_surface_bg` (e.g. app or URL chip).
 fn put_chip(pen: &mut Pen<'_>, text: &str, fg_style: Style, ctx: &Ctx<'_>) -> Rect {
     let padded = if ctx.ascii || !ctx.theme.supports_tonal_surfaces() {
         format!("[{text}]")
@@ -888,9 +869,9 @@ fn put_chip(pen: &mut Pen<'_>, text: &str, fg_style: Style, ctx: &Ctx<'_>) -> Re
     let probe = Rect::new(pen.x, pen.y, w, 1);
     let hovered = ctx.hovered(probe);
     let style = if hovered {
-        ctx.theme.pill_surface(true)
+        ctx.theme.surface_pill_style(true)
     } else if ctx.theme.supports_tonal_surfaces() && !ctx.ascii {
-        fg_style.bg(ctx.theme.elevated_bg())
+        fg_style.bg(ctx.theme.pill_surface_bg())
     } else {
         fg_style
     };
@@ -1067,7 +1048,7 @@ const fn view_icon(view: ActiveView, ascii: bool) -> &'static str {
 
 fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
     let focused = state.pane_focus == PaneFocus::Sidebar;
-    let bg = ctx.theme.sidebar_bg();
+    let bg = ctx.theme.sidebar_surface_bg();
     let bottom = area.bottom();
     let mut y = area.y.saturating_add(u16::from(area.height >= 12));
 
@@ -1101,7 +1082,7 @@ fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, o
         let row_bg = if active {
             ctx.theme.tokens().selection_bg
         } else if hovered {
-            ctx.theme.elevated_bg()
+            ctx.theme.elevated_surface_bg()
         } else {
             bg
         };
@@ -1180,7 +1161,7 @@ fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, o
         let row_bg = if filtered {
             ctx.theme.tokens().selection_bg
         } else if hovered {
-            ctx.theme.elevated_bg()
+            ctx.theme.elevated_surface_bg()
         } else {
             bg
         };
@@ -1576,7 +1557,7 @@ fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         let style = if state.inbox_filter == *id {
             ctx.theme.brand_pill(hovered)
         } else {
-            ctx.theme.pill_surface(hovered)
+            ctx.theme.surface_pill_style(hovered)
         };
         let rect = pen.put(&text, style);
         out.hits.push(rect, HitTarget::InboxChip(i));
@@ -1908,7 +1889,7 @@ fn draw_objectives(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>
         let y = area.y.saturating_add(dy);
         for (dx, label, delta) in [(0u16, minus, -5i16), (4, plus, 5)] {
             let rect = Rect::new(bx.saturating_add(dx), y, 3, 1);
-            let style = ctx.theme.pill_surface(ctx.hovered(rect));
+            let style = ctx.theme.surface_pill_style(ctx.hovered(rect));
             buf.set_stringn(rect.x, y, label, 3, style);
             out.hits.push(rect, HitTarget::KrAdjust { row: idx, delta });
         }
@@ -2017,7 +1998,7 @@ fn obj_row_line(
 
 fn draw_inspector(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
     let focused = state.pane_focus == PaneFocus::Inspector;
-    let bg = ctx.theme.sidebar_bg();
+    let bg = ctx.theme.sidebar_surface_bg();
     let pad_x: u16 = if area.width >= 26 { 2 } else { 1 };
     let padded = Rect::new(
         area.x.saturating_add(pad_x),
@@ -2160,7 +2141,7 @@ fn draw_task_detail(
         ),
         (InspectorTab::Log, format!("Log {}", detail.worklogs.len())),
     ];
-    let bg = ctx.theme.sidebar_bg();
+    let bg = ctx.theme.sidebar_surface_bg();
     let mut pen = Pen::new(buf, Rect::new(inner.x, y, inner.width, 1));
     let mut active_span: Option<(u16, u16)> = None;
     for (tab, label) in tabs {
@@ -2613,8 +2594,8 @@ fn draw_status_line(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_
     }
     let y = area.bottom() - 1;
     let bar = Rect::new(area.x, y, area.width, 1);
-    let bar_bg = ctx.theme.bar_bg();
-    buf.set_style(bar, ctx.theme.surface_bar());
+    let bar_bg = ctx.theme.bar_surface_bg();
+    buf.set_style(bar, ctx.theme.surface_bar_style());
 
     let pad_x: u16 = if area.width >= 60 { 2 } else { 1 };
 
@@ -2761,59 +2742,21 @@ fn draw_toast(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>) {
 
 // ───────────────────────────── Modals ─────────────────────────────
 
-/// Softens every underlying cell when a modal floats above so the dialog gains real Z-depth
-/// (OpenCode / Linear style backdrop scrim). No-op under `NO_COLOR` / 16-color terminals.
-fn apply_backdrop_scrim(buf: &mut Buffer, area: Rect, theme: &Theme) {
-    let Some((fg, bg)) = theme.scrim_colors() else {
-        return;
-    };
-    let area = area.intersection(buf.area);
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            let cell = &mut buf[(x, y)];
-            cell.set_fg(fg).set_bg(bg);
-        }
-    }
-}
-
-/// Clears a centered floating card (`bg_elevated`, borderless on tonal terminals, crisp hairline
-/// fallback on `NO_COLOR`/16-color/ASCII) and returns `(outer, padded inner)`.
+/// Clears a centered floating card (`draw_elevated_card` from `bitefoundry-tui-chrome`) and
+/// returns `(outer, padded inner)`.
 fn modal_box(
     buf: &mut Buffer,
     area: Rect,
     size: (u16, u16),
     title: &str,
     ctx: &Ctx<'_>,
-    hits: &mut HitMap<HitTarget>,
 ) -> (Rect, Rect) {
     let rect = centered_modal_rect(area, size.0, size.1);
     if rect.width < 8 || rect.height < 4 {
         return (rect, Rect::ZERO);
     }
-    clear_box_area(buf, rect);
-    buf.set_style(rect, ctx.theme.surface_elevated());
-
-    if !ctx.theme.supports_tonal_surfaces() || ctx.ascii {
-        let tabs: &[FrameTab] = &[];
-        let hints: &[FrameHint<FrameButton>] = &[];
-        let header = FrameHeader {
-            title_prefix: title,
-            mode_badge: None,
-            tabs,
-            hints,
-        };
-        let mut styles = ctx.fs;
-        styles.title = ctx.brand();
-        let inner = draw_rounded_frame(
-            buf,
-            rect,
-            &header,
-            &styles,
-            ctx.hover,
-            hits,
-            HitTarget::Tab,
-            HitTarget::FrameButton,
-        );
+    let inner = draw_elevated_card(buf, rect, title, Some(ctx.brand()), &ctx.fs);
+    if !ctx.fs.use_tonal_chrome() {
         let padded = Rect::new(
             inner.x.saturating_add(1),
             inner.y,
@@ -2822,28 +2765,6 @@ fn modal_box(
         );
         return (rect, padded);
     }
-
-    // Modern borderless elevated dialog card: top title row with left brand bar + Esc badge,
-    // 2-cell horizontal padding, 1-cell bottom margin.
-    let bg = ctx.theme.elevated_bg();
-    let header_row = Rect::new(rect.x, rect.y, rect.width, 1);
-    buf.set_stringn(
-        rect.x,
-        rect.y,
-        ctx.marker(),
-        1,
-        ctx.on_surface(ctx.brand(), bg),
-    );
-    let mut pen = Pen::new(
-        buf,
-        Rect::new(rect.x + 2, rect.y, rect.width.saturating_sub(4), 1),
-    );
-    pen.put(
-        &ctx.truncate(title, pen.room().saturating_sub(6)),
-        ctx.on_surface(ctx.brand(), bg),
-    );
-    put_right(buf, header_row, "Esc", ctx.on_surface(ctx.subtle(), bg));
-
     let pad_x: u16 = if rect.width >= 36 { 2 } else { 1 };
     let padded = Rect::new(
         rect.x.saturating_add(pad_x),
@@ -2874,7 +2795,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
     let Some(modal) = state.modal.as_mut() else {
         return;
     };
-    apply_backdrop_scrim(frame.buffer_mut(), area, ctx.theme);
+    apply_backdrop_scrim(frame.buffer_mut(), area, ctx.theme.tokens());
     let hits = &mut state.hits;
     match modal {
         ModalState::ThemePicker {
@@ -2908,7 +2829,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
             let buf = frame.buffer_mut();
             let filtered = palette.filtered_indices();
             let height = modal_height(filtered.len(), 6, 10, 22);
-            let (outer, inner) = modal_box(buf, area, (78, height), &palette.title, ctx, hits);
+            let (outer, inner) = modal_box(buf, area, (78, height), &palette.title, ctx);
             state.pane_rects.modal = outer;
             paint_input(
                 buf,
@@ -2963,7 +2884,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
         }
         ModalState::QuickAdd { input, cursor } => {
             let buf = frame.buffer_mut();
-            let (outer, inner) = modal_box(buf, area, (78, 9), "Quick add", ctx, hits);
+            let (outer, inner) = modal_box(buf, area, (78, 9), "Quick add", ctx);
             state.pane_rects.modal = outer;
             let placeholder = "Review PR !P1 @내일 #ux ~45m ^O-002";
             paint_input(buf, row_at(inner, 0), input, *cursor, placeholder, ctx);
@@ -3005,7 +2926,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
         } => {
             let buf = frame.buffer_mut();
             let height = modal_height(results.len(), 6, 9, 24);
-            let (outer, inner) = modal_box(buf, area, (90, height), "Search", ctx, hits);
+            let (outer, inner) = modal_box(buf, area, (90, height), "Search", ctx);
             state.pane_rects.modal = outer;
             let placeholder = "tasks, objectives, logs, inbox… (한국어 OK)";
             paint_input(buf, row_at(inner, 0), query, *cursor, placeholder, ctx);
@@ -3053,7 +2974,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
             ..
         } => {
             let buf = frame.buffer_mut();
-            let (outer, inner) = modal_box(buf, area, (78, 7), title.as_str(), ctx, hits);
+            let (outer, inner) = modal_box(buf, area, (78, 7), title.as_str(), ctx);
             state.pane_rects.modal = outer;
             paint_input(buf, row_at(inner, 0), input, *cursor, placeholder, ctx);
             let help = match kind {
@@ -3076,7 +2997,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
             let buf = frame.buffer_mut();
             let title = format!("Link {inbox_id} to a task");
             let height = modal_height(tasks.len(), 4, 8, 22);
-            let (outer, inner) = modal_box(buf, area, (80, height), &title, ctx, hits);
+            let (outer, inner) = modal_box(buf, area, (80, height), &title, ctx);
             state.pane_rects.modal = outer;
             let width = usize::from(inner.width.saturating_sub(2));
             let rows: Vec<Row> = tasks
@@ -3100,7 +3021,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, state: &mut AppState, ctx: &Ctx<'_>
         } => {
             let buf = frame.buffer_mut();
             let height = modal_height(workspaces.len() + 1, 5, 8, 20);
-            let (outer, inner) = modal_box(buf, area, (60, height), "Workspaces", ctx, hits);
+            let (outer, inner) = modal_box(buf, area, (60, height), "Workspaces", ctx);
             state.pane_rects.modal = outer;
             let mut rows: Vec<Row> = workspaces
                 .iter()
@@ -3169,7 +3090,7 @@ fn draw_reader_modal(
         .clamp(12, 42)
         .min(area.height.saturating_sub(2));
     let box_title = format!("Reader{}{}", ctx.sep(), reader.item_id);
-    let (outer, inner) = modal_box(buf, area, (w, h), &box_title, ctx, hits);
+    let (outer, inner) = modal_box(buf, area, (w, h), &box_title, ctx);
     if inner.width < 10 || inner.height < 6 {
         return (outer, None);
     }
