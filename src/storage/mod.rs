@@ -1297,13 +1297,14 @@ impl WorkStore {
         &self,
         id: &str,
         created_at: &str,
+        updated_at: &str,
         completed_at: Option<&str>,
     ) -> Result<()> {
         self.write(|tx| {
             tx.execute(
-                "UPDATE tasks SET created_at = ?2, completed_at = COALESCE(?3, completed_at) \
+                "UPDATE tasks SET created_at = ?2, updated_at = ?3, completed_at = COALESCE(?4, completed_at) \
                  WHERE id = ?1",
-                params![id, created_at, completed_at],
+                params![id, created_at, updated_at, completed_at],
             )?;
             Ok(())
         })

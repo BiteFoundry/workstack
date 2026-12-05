@@ -363,10 +363,11 @@ pub fn seed_demo_workspace(store: &WorkStore, today: NaiveDate) -> Result<()> {
         (&legacy_export.id, -6, None),
         (&one_on_one.id, 0, None),
     ];
+    let seeded_updated_at = stamp(today, "12:00");
     for (id, created_offset, completed) in backdate {
         let created_at = stamp(today + Duration::days(created_offset), "09:30");
         let completed_at = completed.map(|(offset, hm)| stamp(today + Duration::days(offset), hm));
-        store.set_task_timestamps(id, &created_at, completed_at.as_deref())?;
+        store.set_task_timestamps(id, &created_at, &seeded_updated_at, completed_at.as_deref())?;
     }
 
     // --- Check-ins, worklogs & checkpoint across the past 5 days ----------------------------
