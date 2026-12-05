@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/workstack",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "mcpName": "io.github.BiteFoundry/workstack",
   "description": "Work App Multiplexer & personal execution hub for knowledge work — Focus, Board, Unified Plugin Inbox, Review, OKRs, CLI, TUI, HTTP API & MCP",
   "repository": {
@@ -40,11 +40,11 @@
     "build:npm": "node scripts/build-npm.mjs"
   },
   "optionalDependencies": {
-    "@bitefoundry/workstack-win32-x64": "0.3.1",
-    "@bitefoundry/workstack-win32-arm64": "0.3.1",
-    "@bitefoundry/workstack-darwin-x64": "0.3.1",
-    "@bitefoundry/workstack-darwin-arm64": "0.3.1",
-    "@bitefoundry/workstack-linux-x64": "0.3.1",
-    "@bitefoundry/workstack-linux-arm64": "0.3.1"
+    "@bitefoundry/workstack-win32-x64": "0.3.2",
+    "@bitefoundry/workstack-win32-arm64": "0.3.2",
+    "@bitefoundry/workstack-darwin-x64": "0.3.2",
+    "@bitefoundry/workstack-darwin-arm64": "0.3.2",
+    "@bitefoundry/workstack-linux-x64": "0.3.2",
+    "@bitefoundry/workstack-linux-arm64": "0.3.2"
   }
 }
