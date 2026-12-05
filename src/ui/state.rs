@@ -2121,6 +2121,8 @@ impl AppState {
         let before = self.total_inbox_count();
         self.plugins = registry;
         self.plugin_pull_in_flight = false;
+        // Pulled items may have changed upstream: the next Reader open fetches them again.
+        self.reader_cache.clear();
         self.reload_all();
         let added = self.total_inbox_count().saturating_sub(before);
         let what = only

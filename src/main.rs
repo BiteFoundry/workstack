@@ -25,10 +25,10 @@ const BIN_NAME: &str = "bitefoundry-workstack";
 /// Global flags that consume the following argument (skipped when locating the subcommand).
 const FLAGS_WITH_VALUE: &[&str] = &["--workspace", "-w", "--theme"];
 
-/// WorkStack commands that run servers, the TUI, concurrent plugin pulls (`JoinSet` +
-/// `tokio::process`), plugin handoffs, or network updates. Bare invocations (TUI) are always
-/// multi-threaded by `needs_multi_thread_runtime`.
-const WORKSTACK_MULTI_THREAD_CMDS: &[&str] = &["tui", "inbox", "plugins", "serve", "mcp", "update"];
+/// WorkStack commands that run the TUI or the HTTP server. Bare invocations (TUI) are always
+/// multi-threaded by `needs_multi_thread_runtime`; everything else, `mcp` included, runs on a
+/// current-thread runtime.
+const WORKSTACK_MULTI_THREAD_CMDS: &[&str] = &["tui", "serve"];
 
 fn wants_multi_thread_runtime<I, S>(args: I) -> bool
 where
@@ -99,18 +99,14 @@ mod tests {
     use super::{wants_multi_thread_runtime, BIN_NAME};
 
     #[test]
-    fn tui_servers_and_process_spawning_commands_use_multi_thread_runtime() {
+    fn tui_and_serve_use_multi_thread_runtime() {
         for args in [
             vec![BIN_NAME],
             vec![BIN_NAME, "--demo"],
             vec![BIN_NAME, "-w", "work", "--no-nerd-fonts"],
             vec![BIN_NAME, "--theme=nord"],
             vec![BIN_NAME, "tui"],
-            vec![BIN_NAME, "--workspace", "work", "inbox", "pull"],
-            vec![BIN_NAME, "plugins", "open", "outlook"],
             vec![BIN_NAME, "serve", "--port", "9000"],
-            vec![BIN_NAME, "mcp", "--read-only"],
-            vec![BIN_NAME, "update", "--check"],
         ] {
             assert!(
                 wants_multi_thread_runtime(&args),
@@ -131,6 +127,10 @@ mod tests {
             vec![BIN_NAME, "alias", "status"],
             vec![BIN_NAME, "--help"],
             vec![BIN_NAME, "-V"],
+            vec![BIN_NAME, "mcp", "--read-only"],
+            vec![BIN_NAME, "--workspace", "work", "inbox", "pull"],
+            vec![BIN_NAME, "plugins", "open", "outlook"],
+            vec![BIN_NAME, "update", "--check"],
         ] {
             assert!(
                 !wants_multi_thread_runtime(&args),

@@ -623,6 +623,17 @@ mod tests {
     }
 
     #[test]
+    fn inbox_pull_drops_cached_reader_bodies() {
+        let mut state = demo_state();
+        state
+            .reader_cache
+            .insert(("outlook".into(), "ref-1".into()), "Old body".into());
+        let registry = PluginRegistry::from_manifests(builtin_manifests(), &AppConfig::default());
+        state.finish_pull(registry, &[], None);
+        assert!(state.reader_cache.is_empty());
+    }
+
+    #[test]
     fn rendered_text_is_sanitized() {
         let mut state = demo_state();
         assert!(state.create_quick_task("Evil \u{1b}[31mred\u{7} title"));
