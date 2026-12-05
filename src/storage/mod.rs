@@ -706,7 +706,7 @@ impl WorkStore {
             q => q,
         };
         self.write(|tx| {
-            let id = next_id(tx, "objectives", OBJECTIVE_PREFIX, OBJECTIVE_ID_WIDTH)?;
+            let id = next_id(tx, OBJECTIVE_PREFIX, OBJECTIVE_ID_WIDTH)?;
             let now = now_timestamp();
             tx.execute(
                 "INSERT INTO objectives (id, quarter, title, status, created_at, updated_at) \
@@ -788,7 +788,7 @@ impl WorkStore {
             if !row_exists(tx, "objectives", &objective_id)? {
                 bail!("objective {objective_id} not found");
             }
-            let id = next_id(tx, "key_results", KEY_RESULT_PREFIX, KEY_RESULT_ID_WIDTH)?;
+            let id = next_id(tx, KEY_RESULT_PREFIX, KEY_RESULT_ID_WIDTH)?;
             let position: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(position), 0) + 1 FROM key_results WHERE objective_id = ?1",
                 params![objective_id],
@@ -1016,7 +1016,7 @@ impl WorkStore {
         let summary = summary.trim().to_string();
         let source_url = clean_url(source_url);
         self.write(|tx| {
-            let id = next_id(tx, "inbox_items", INBOX_PREFIX, INBOX_ID_WIDTH)?;
+            let id = next_id(tx, INBOX_PREFIX, INBOX_ID_WIDTH)?;
             let now = now_timestamp();
             tx.execute(
                 "INSERT INTO inbox_items (id, plugin_id, source_ref, source_url, title, summary, \
@@ -1044,7 +1044,7 @@ impl WorkStore {
         }
         self.write(|tx| {
             let now = now_timestamp();
-            let mut next_number = next_id_number(tx, "inbox_items", INBOX_PREFIX)?;
+            let mut next_number = next_id_number(tx, INBOX_PREFIX)?;
             let mut inserted = 0usize;
             for item in items {
                 let plugin_id = item.plugin_id.trim().to_ascii_lowercase();
@@ -1321,21 +1321,20 @@ fn ensure_task_exists(conn: &Connection, id: &str) -> Result<()> {
     }
 }
 
-/// Issues the next id for `prefix`. Ids are never reused: the number is above both the live
-/// maximum and the highest number ever issued (`id_counters`), which this call advances.
-fn next_id(conn: &Connection, table: &str, prefix: &str, width: usize) -> Result<String> {
-    let number = next_id_number(conn, table, prefix)?;
+/// Issues the next id for `prefix` and advances its counter so deleted ids are never reused.
+fn next_id(conn: &Connection, prefix: &str, width: usize) -> Result<String> {
+    let number = next_id_number(conn, prefix)?;
     record_issued_id(conn, prefix, number)?;
     Ok(format_id(prefix, number, width))
 }
 
-fn next_id_number(conn: &Connection, table: &str, prefix: &str) -> Result<i64> {
+fn next_id_number(conn: &Connection, prefix: &str) -> Result<i64> {
     let issued: i64 = conn.query_row(
         "SELECT COALESCE(MAX(last_num), 0) FROM id_counters WHERE prefix = ?1",
         params![prefix],
         |r| r.get(0),
     )?;
-    Ok(max_id_number(conn, table, prefix)?.max(issued) + 1)
+    Ok(issued + 1)
 }
 
 fn record_issued_id(conn: &Connection, prefix: &str, number: i64) -> Result<()> {
@@ -1480,7 +1479,7 @@ fn insert_task(conn: &Connection, new: &NewTask) -> Result<String> {
     let tags_json = serde_json::to_string(&normalize_tags(&new.tags))?;
     let parent_id = clean_opt(new.parent_id.as_deref()).map(|p| norm_id(&p));
     let source_plugin = clean_opt(new.source_plugin.as_deref()).map(|p| p.to_ascii_lowercase());
-    let id = next_id(conn, "tasks", TASK_PREFIX, TASK_ID_WIDTH)?;
+    let id = next_id(conn, TASK_PREFIX, TASK_ID_WIDTH)?;
     conn.execute(
         "INSERT INTO tasks (id, title, detail, status, priority, due, scheduled, \
          estimate_minutes, tags_json, parent_id, source_plugin, source_ref, source_url, \
@@ -2658,6 +2657,20 @@ mod tests {
             .collect();
         let pos = |id: &str| order.iter().position(|x| x == id).unwrap();
         assert!(pos(&manual.id) < pos(&m1.id));
+    }
+
+    #[test]
+    fn next_id_number_uses_only_the_counter_after_delete() {
+        let s = store();
+        let task = quick_task(&s, "Delete me");
+        assert!(s.delete_task(&task.id).unwrap());
+        s.write(|tx| {
+            // Make any attempt to scan the live task table fail.
+            tx.execute("ALTER TABLE tasks RENAME TO archived_tasks", [])?;
+            assert_eq!(next_id_number(tx, TASK_PREFIX)?, 2);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
