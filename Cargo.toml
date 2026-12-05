@@ -32,14 +32,14 @@ default = []
 anyhow = "1"
 arboard = "3"
 axum = "0.8"
-bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0", default-features = false }
-bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0" }
-bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0", default-features = false, features = ["cli", "updater"] }
-bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0" }
-bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0", features = ["bundled"] }
-bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0" }
-bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0" }
-bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.7.0" }
+bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0", default-features = false }
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0", default-features = false, features = ["cli", "updater"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0" }
+bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0", features = ["bundled"] }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.8.0" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
