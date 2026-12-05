@@ -566,7 +566,11 @@ async fn list_plugins(State(api): State<ApiState>) -> ApiResult<Json<Value>> {
     registry.sync_counts(&counts);
     let plugins = serde_json::to_value(registry.list())
         .map_err(|err| ApiError::internal(format!("failed to serialize plugins: {err}")))?;
-    Ok(Json(json!({ "plugins": plugins })))
+    let mut result = json!({ "plugins": plugins });
+    if !registry.warnings().is_empty() {
+        result["warnings"] = json!(registry.warnings());
+    }
+    Ok(Json(result))
 }
 
 async fn search(

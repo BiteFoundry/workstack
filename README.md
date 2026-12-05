@@ -159,6 +159,21 @@ Remove-Item -Recurse -Force "$env:LOCALAPPDATA\bitefoundry-workstack"   # Window
 rm -rf ~/.local/share/bitefoundry-workstack                             # Linux
 ```
 
+### Verifying Release Binaries
+
+Download the release asset and its matching `SHA256SUMS.txt` from the same GitHub Release. Current releases publish `SHA256SUMS.txt` and GitHub build-provenance attestations for release archives (`.tar.gz`/`.zip`), standalone Windows x64 `bitefoundry-workstack.exe`, and `SHA256SUMS.txt` itself (npm packages also publish with `--provenance`):
+
+```sh
+# Verify build provenance for a downloaded archive or bitefoundry-workstack.exe (and optionally SHA256SUMS.txt)
+gh attestation verify bitefoundry-workstack.exe --repo BiteFoundry/workstack
+gh attestation verify SHA256SUMS.txt --repo BiteFoundry/workstack
+
+# Verify SHA-256 checksum (confirm your downloaded filename prints "OK")
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+Windows executables are not yet Authenticode-signed; verify downloaded binaries with `gh attestation verify` or `SHA256SUMS.txt` before running.
+
 ### Custom plugins (OneNote example)
 
 Drop a TOML manifest into the config directory's `plugins/` folder. A file whose `id` matches a

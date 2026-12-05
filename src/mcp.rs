@@ -133,7 +133,11 @@ impl WorkstackMcpHandler {
                 let counts = self.store.inbox_counts_by_plugin().map_err(store_err)?;
                 let mut registry = PluginRegistry::load(&self.config, &user_plugins_dir());
                 registry.sync_counts(&counts);
-                structured(&json!({ "plugins": to_json(registry.list())? }))
+                let mut result = json!({ "plugins": to_json(registry.list())? });
+                if !registry.warnings().is_empty() {
+                    result["warnings"] = json!(registry.warnings());
+                }
+                structured(&result)
             }
 
             // ---------------------------------------------------------------- writes

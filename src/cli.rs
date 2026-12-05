@@ -1119,6 +1119,9 @@ async fn cmd_plugins(s: &Session, cmd: PluginsCommand) -> Result<()> {
         PluginsCommand::List => {
             let counts = s.store.inbox_counts_by_plugin()?;
             let rows = plugin_rows(&registry, &s.config, &counts);
+            for w in registry.warnings() {
+                eprintln!("Warning: {}", clean(w));
+            }
             if s.json {
                 return print_json(&rows);
             }
@@ -1658,6 +1661,7 @@ fn cmd_doctor(globals: &Globals) -> Result<()> {
                 "installed": installed,
                 "enabled": enabled,
                 "dir": plugins_dir.display().to_string(),
+                "warnings": registry.warnings(),
             },
         }))?;
         return reported_outcome(db_failed);
@@ -1684,6 +1688,9 @@ fn cmd_doctor(globals: &Globals) -> Result<()> {
         rows.len()
     );
     println!("  Plugins dir:  {}", clean_path(&plugins_dir));
+    for w in registry.warnings() {
+        println!("  Plugin warn:  {}", clean(w));
+    }
     if let Some(hint) = &database.hint {
         println!("  Hint:         {}", clean(hint));
     }
