@@ -448,6 +448,8 @@ pub struct AppState {
     pub focus_offset: usize,
 
     pub board_tasks: [Vec<Task>; 4],
+    /// `(column, row)` of every `board_tasks` entry, rebuilt with it in `try_reload`.
+    pub task_by_id: HashMap<String, (usize, usize)>,
     pub board_col: usize,
     pub board_row: [usize; 4],
     pub board_offset: [usize; 4],
@@ -484,6 +486,8 @@ pub struct AppState {
     pub pending_pull: Option<Option<String>>,
     pub pending_handoff: Option<PendingHandoff>,
     pub reader_cache: HashMap<(String, String), String>,
+    /// Inspector Markdown (task detail or inbox preview), reused like the Reader's lines.
+    pub inspector_md: ReaderLines,
     pub pending_read: Option<PendingRead>,
     pub reader_in_flight: bool,
     pub reader_request_seq: u64,
@@ -544,6 +548,7 @@ impl AppState {
             focus_selected: 0,
             focus_offset: 0,
             board_tasks: Default::default(),
+            task_by_id: HashMap::new(),
             board_col: 0,
             board_row: [0; 4],
             board_offset: [0; 4],
@@ -575,6 +580,7 @@ impl AppState {
             pending_pull: None,
             pending_handoff: None,
             reader_cache: HashMap::new(),
+            inspector_md: ReaderLines::default(),
             pending_read: None,
             reader_in_flight: false,
             reader_request_seq: 0,
@@ -638,6 +644,15 @@ impl AppState {
             col.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         }
         self.board_tasks = cols;
+        self.task_by_id = self
+            .board_tasks
+            .iter()
+            .enumerate()
+            .flat_map(|(col, tasks)| {
+                let ids = tasks.iter().enumerate();
+                ids.map(move |(row, task)| (task.id.clone(), (col, row)))
+            })
+            .collect();
 
         self.inbox_counts = self.store.inbox_counts_by_plugin()?;
         self.inbox = self.store.list_inbox(self.inbox_filter.as_deref(), false)?;
@@ -817,7 +832,8 @@ impl AppState {
     }
 
     pub fn find_task(&self, id: &str) -> Option<&Task> {
-        self.board_tasks.iter().flatten().find(|t| t.id == id)
+        let &(col, row) = self.task_by_id.get(id)?;
+        self.board_tasks[col].get(row)
     }
 
     pub fn objective(&self, id: &str) -> Option<&ObjectiveWithKrs> {
