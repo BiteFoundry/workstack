@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use bitefoundry_runtime::write_atomic_config;
+use bitefoundry_runtime::{is_windows_reserved_name, write_atomic_config};
 use serde::{Deserialize, Serialize};
 
 pub const APP_DIR_NAME: &str = "bitefoundry-workstack";
@@ -143,6 +143,10 @@ pub fn sanitize_workspace_name(raw: &str) -> String {
     let trimmed = cleaned.trim_matches(['-', '_']);
     if trimmed.is_empty() {
         DEFAULT_WORKSPACE.to_string()
+    } else if is_windows_reserved_name(trimmed) {
+        // `con.db` and the like cannot exist on Windows. The `_` is trimmed and added back on
+        // every pass, so the name still normalizes to itself.
+        format!("{trimmed}_")
     } else {
         trimmed.chars().take(48).collect()
     }
@@ -185,6 +189,27 @@ mod tests {
         assert_eq!(sanitize_workspace_name("Work 2026!"), "work-2026");
         assert_eq!(sanitize_workspace_name("../../../etc"), "etc");
         assert_eq!(sanitize_workspace_name("   "), DEFAULT_WORKSPACE);
+    }
+
+    #[test]
+    fn sanitize_workspace_name_avoids_windows_device_names_idempotently() {
+        assert_eq!(sanitize_workspace_name("CON"), "con_");
+        assert_eq!(sanitize_workspace_name("Lpt1"), "lpt1_");
+        assert_eq!(sanitize_workspace_name("console"), "console");
+        for raw in [
+            "CON",
+            "nul.",
+            " aux ",
+            "com9",
+            "con_",
+            "Work 2026!",
+            "personal",
+        ] {
+            let once = sanitize_workspace_name(raw);
+            assert!(!is_windows_reserved_name(&once), "{once}");
+            assert_eq!(sanitize_workspace_name(&once), once, "{raw}");
+            assert_eq!(workspace_db_path(raw), workspace_db_path(&once));
+        }
     }
 
     #[test]

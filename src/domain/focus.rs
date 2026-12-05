@@ -11,7 +11,7 @@
 //! Tasks with open blockers are placed cleanly in `FocusBoard::blocked` so the main queue
 //! stays immediately actionable.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::Result;
 use chrono::NaiveDate;
@@ -30,7 +30,7 @@ const ACTIVE_OKR_BONUS: i32 = 5;
 
 pub fn compute_focus_board(store: &WorkStore, today: NaiveDate) -> Result<FocusBoard> {
     let day_str = today.format("%Y-%m-%d").to_string();
-    let tasks = store.list_tasks(None)?;
+    let tasks = store.list_active_tasks()?;
     let active_objectives: HashSet<String> = store
         .list_objectives()?
         .into_iter()
@@ -38,18 +38,9 @@ pub fn compute_focus_board(store: &WorkStore, today: NaiveDate) -> Result<FocusB
         .map(|o| o.objective.id)
         .collect();
 
-    let task_status_map: HashMap<&str, TaskStatus> =
-        tasks.iter().map(|t| (t.id.as_str(), t.status)).collect();
-
-    let completed_today = tasks
-        .iter()
-        .filter(|t| {
-            t.status == TaskStatus::Done
-                && t.completed_at
-                    .as_deref()
-                    .is_some_and(|ts| ts.starts_with(&day_str))
-        })
-        .count();
+    // Only open/started tasks block: done and dropped blockers are not in this set.
+    let active_ids: HashSet<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let completed_today = store.count_completed_on(&day_str)?;
 
     let today_checkin = store
         .list_worklogs_for_day(&day_str)?
@@ -66,19 +57,12 @@ pub fn compute_focus_board(store: &WorkStore, today: NaiveDate) -> Result<FocusB
     let mut blocked = Vec::new();
 
     for task in &tasks {
-        if !task.status.is_active() {
-            continue;
-        }
         let objective_ids = all_obj_links.get(&task.id).cloned().unwrap_or_default();
         let open_blockers: Vec<String> = all_deps
             .get(&task.id)
             .into_iter()
             .flatten()
-            .filter(|bid| {
-                task_status_map
-                    .get(bid.as_str())
-                    .is_some_and(|st| st.is_active())
-            })
+            .filter(|bid| active_ids.contains(bid.as_str()))
             .cloned()
             .collect();
         let is_blocked = !open_blockers.is_empty();
@@ -216,6 +200,47 @@ mod tests {
         assert_eq!(
             queue_titles(&store, today),
             ["Overdue report", "Due today item", "Due soon"]
+        );
+    }
+
+    #[test]
+    fn board_counts_today_completions_and_only_open_blockers() {
+        let store = WorkStore::open_in_memory().unwrap();
+        let shipped = add(&store, "Shipped", Priority::P1, None);
+        let done = store.set_task_status(&shipped, TaskStatus::Done).unwrap();
+        let today =
+            NaiveDate::parse_from_str(&done.completed_at.unwrap()[..10], "%Y-%m-%d").unwrap();
+        let open_blocker = add(&store, "Open blocker", Priority::P3, None);
+        let dropped = add(&store, "Dropped blocker", Priority::P3, None);
+        store
+            .set_task_status(&dropped, TaskStatus::Dropped)
+            .unwrap();
+        let waiting = add(&store, "Waiting", Priority::P0, None);
+        store.add_dependency(&waiting, &open_blocker).unwrap();
+        let unblocked = add(&store, "Unblocked", Priority::P1, None);
+        store.add_dependency(&unblocked, &shipped).unwrap();
+        store.add_dependency(&unblocked, &dropped).unwrap();
+        let step = store.add_subtask(&unblocked, "Step one").unwrap();
+        store.add_subtask(&unblocked, "Step two").unwrap();
+        store.toggle_subtask(step.id).unwrap();
+
+        let board = compute_focus_board(&store, today).unwrap();
+        assert_eq!(board.completed_today, 1);
+        assert_eq!(queue_titles(&store, today), ["Unblocked", "Open blocker"]);
+        assert_eq!(
+            (board.queue[0].subtask_done, board.queue[0].subtask_total),
+            (1, 2)
+        );
+        assert!(board.queue[0].open_blockers.is_empty());
+        assert_eq!(board.blocked.len(), 1);
+        assert_eq!(board.blocked[0].task.title, "Waiting");
+        assert_eq!(board.blocked[0].open_blockers, [open_blocker]);
+        let tomorrow = today.succ_opt().unwrap();
+        assert_eq!(
+            compute_focus_board(&store, tomorrow)
+                .unwrap()
+                .completed_today,
+            0
         );
     }
 

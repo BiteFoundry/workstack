@@ -7,11 +7,14 @@
 //!   `"confirm": true`; normal writes run on the first call.
 //! - Every tool schema declares `"additionalProperties": false` and handlers reject unknown keys.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use bitefoundry_mcp::{
     run_stdio, Args, BoxFuture, McpError, McpHandler, McpServerConfig, McpToolDef, ToolAnnotations,
     ToolCallOutput,
 };
+use bitefoundry_serve::default_http_mcp_config;
 use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -25,7 +28,7 @@ use crate::{
     models::{CheckpointMeta, NewTask, Priority, TaskPatch, TaskStatus},
     plugins::{pull_all_into_store, PluginRegistry},
     serve::{merge_unique, normalize_objective_ids, normalize_tags, resolve_day, today},
-    storage::WorkStore,
+    storage::{StaleTask, WorkStore},
 };
 
 /// Server name reported in `initialize.serverInfo.name`.
@@ -39,20 +42,32 @@ Hard deletes require \"confirm\": true.";
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 100;
 
-/// MCP handler backed by a [`WorkStore`] and the active [`AppConfig`].
+/// MCP handler backed by a [`WorkStore`] and the active [`AppConfig`]. Cheap to clone.
+#[derive(Clone)]
 pub struct WorkstackMcpHandler {
     store: WorkStore,
-    config: AppConfig,
-    tools: Vec<McpToolDef>,
+    config: Arc<AppConfig>,
+    tools: Arc<[McpToolDef]>,
 }
 
 impl WorkstackMcpHandler {
     pub fn new(store: WorkStore, config: AppConfig) -> Self {
         Self {
             store,
-            config,
-            tools: workstack_tools(),
+            config: Arc::new(config),
+            tools: workstack_tools().into(),
         }
+    }
+
+    /// Runs synchronous SQLite / plugin-manifest work on Tokio's blocking pool.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> Result<T, McpError> + Send + 'static,
+    ) -> Result<T, McpError> {
+        let handler = self.clone();
+        tokio::task::spawn_blocking(move || work(&handler))
+            .await
+            .map_err(|err| McpError::internal(format!("tool task failed: {err}")))?
     }
 
     fn call_sync(&self, name: &str, args: Args<'_>) -> Result<ToolCallOutput, McpError> {
@@ -131,13 +146,10 @@ impl WorkstackMcpHandler {
             "plugins_list" => {
                 args.reject_unknown(&[])?;
                 let counts = self.store.inbox_counts_by_plugin().map_err(store_err)?;
-                let mut registry = PluginRegistry::load(&self.config, &user_plugins_dir());
+                let plugins_dir = user_plugins_dir();
+                let mut registry = PluginRegistry::load(&self.config, &plugins_dir);
                 registry.sync_counts(&counts);
-                let mut result = json!({ "plugins": to_json(registry.list())? });
-                if !registry.warnings().is_empty() {
-                    result["warnings"] = json!(registry.warnings());
-                }
-                structured(&result)
+                structured(&registry.remote_view(&plugins_dir))
             }
 
             // ---------------------------------------------------------------- writes
@@ -168,8 +180,10 @@ impl WorkstackMcpHandler {
                     "estimate_minutes",
                     "tags",
                     "objective_ids",
+                    "expected_updated_at",
                 ])?;
                 let id = args.required_str("id")?;
+                let expected_updated_at = args.optional_str("expected_updated_at")?;
                 let patch = TaskPatch {
                     title: args.optional_str("title")?,
                     detail: args.optional_text("detail")?,
@@ -189,7 +203,10 @@ impl WorkstackMcpHandler {
                         .map(|ids| dedup(normalize_objective_ids(ids))),
                 };
                 self.ensure_task(&id)?;
-                let task = self.store.update_task(&id, patch).map_err(store_err)?;
+                let task = self
+                    .store
+                    .update_task_checked(&id, patch, expected_updated_at.as_deref())
+                    .map_err(store_err)?;
                 structured(&task)
             }
             "task_set_status" => {
@@ -297,7 +314,9 @@ impl WorkstackMcpHandler {
     async fn inbox_pull(&self, args: Args<'_>) -> Result<ToolCallOutput, McpError> {
         args.reject_unknown(&["plugin_id"])?;
         let plugin_id = args.optional_str("plugin_id")?;
-        let mut registry = PluginRegistry::load(&self.config, &user_plugins_dir());
+        let mut registry = self
+            .blocking(|h| Ok(PluginRegistry::load(&h.config, &user_plugins_dir())))
+            .await?;
         if let Some(id) = plugin_id.as_deref() {
             if registry.get(id).is_none() {
                 return Err(not_found("plugin", id));
@@ -311,7 +330,9 @@ impl WorkstackMcpHandler {
             .collect();
         let targeted_failure =
             plugin_id.is_some() && reports.iter().any(|r| r.error.is_some() && !r.muted);
-        let counts = self.store.inbox_counts_by_plugin().map_err(store_err)?;
+        let counts = self
+            .blocking(|h| h.store.inbox_counts_by_plugin().map_err(store_err))
+            .await?;
         Ok(structured(&json!({
             "reports": to_json(&reports)?,
             "failed": failed,
@@ -339,12 +360,12 @@ impl McpHandler for WorkstackMcpHandler {
         raw: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
         Box::pin(async move {
-            let args = Args::new(&raw)?;
             if name == "inbox_pull" {
-                self.inbox_pull(args).await
-            } else {
-                self.call_sync(name, args)
+                return self.inbox_pull(Args::new(&raw)?).await;
             }
+            let name = name.to_string();
+            self.blocking(move |h| h.call_sync(&name, Args::new(&raw)?))
+                .await
         })
     }
 }
@@ -354,6 +375,15 @@ pub fn mcp_config(read_only: bool) -> McpServerConfig {
     McpServerConfig::new(SERVER_NAME, env!("CARGO_PKG_VERSION"))
         .with_instructions(INSTRUCTIONS)
         .with_read_only(read_only)
+}
+
+/// Streamable HTTP MCP (`serve`, `POST /mcp`) configuration: write tools stay hidden and
+/// rejected unless `allow_write` (`--mcp-allow-write`).
+pub fn http_mcp_config(allow_write: bool, max_output_chars: usize) -> McpServerConfig {
+    default_http_mcp_config(SERVER_NAME, env!("CARGO_PKG_VERSION"))
+        .with_instructions(INSTRUCTIONS)
+        .with_read_only(!allow_write)
+        .with_max_output_chars(max_output_chars)
 }
 
 /// Runs the WorkStack MCP server over stdin/stdout until EOF.
@@ -498,7 +528,8 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
                     "scheduled": nullable_date("Scheduled day"),
                     "estimate_minutes": { "type": ["integer", "null"], "minimum": 0, "description": "null clears it" },
                     "tags": string_array("Replacement tag list"),
-                    "objective_ids": string_array("Replacement objective ID list")
+                    "objective_ids": string_array("Replacement objective ID list"),
+                    "expected_updated_at": text("updated_at from your last read; the update fails with a conflict if the task changed since")
                 }),
                 &["id"],
             ),
@@ -753,7 +784,9 @@ fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<Value, McpError> {
 
 fn store_err(err: anyhow::Error) -> McpError {
     let message = format!("{err:#}");
-    if message.contains("not found") {
+    if err.is::<StaleTask>() {
+        McpError::coded("conflict", message)
+    } else if message.contains("not found") {
         McpError::coded("not_found", message)
     } else {
         McpError::internal(message)
@@ -912,6 +945,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(content(&started)["status"], "started");
+    }
+
+    #[tokio::test]
+    async fn task_update_rejects_a_stale_expected_updated_at() {
+        let h = handler();
+        let created = h
+            .call_tool("task_create", json!({ "title": "Draft" }))
+            .await
+            .unwrap();
+        let id = content(&created)["id"].as_str().unwrap().to_string();
+        let read = content(&created)["updated_at"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mine = json!({ "id": id, "title": "Mine", "expected_updated_at": read });
+        let first = h.call_tool("task_update", mine).await.unwrap();
+        assert_ne!(content(&first)["updated_at"], read.as_str());
+        let theirs = json!({ "id": id, "title": "Theirs", "expected_updated_at": read });
+        let stale = h.call_tool("task_update", theirs).await.unwrap_err();
+        assert!(matches!(stale, McpError::Coded { ref code, .. } if code == "conflict"));
+        assert_eq!(h.store.get_task(&id).unwrap().unwrap().title, "Mine");
     }
 
     #[tokio::test]

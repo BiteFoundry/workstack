@@ -19,9 +19,10 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use bitefoundry_mcp::McpServerConfig;
 use bitefoundry_serve::{
-    bind_and_serve, harden_router, require_json_content_type, require_json_content_type_for_body,
-    ApiError, HardenedServeConfig, ServeOptions,
+    bind_and_serve, harden_router, mcp_router, require_json_content_type,
+    require_json_content_type_for_body, ApiError, HardenedServeConfig, ServeOptions,
 };
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
@@ -34,12 +35,13 @@ use crate::{
         parse_quick_add, quick_add::parse_due_token, render_daily_markdown,
         render_task_context_markdown, render_weekly_markdown,
     },
+    mcp::{http_mcp_config, WorkstackMcpHandler},
     models::{
         DayReview, FocusBoard, InboxItem, InboxStatus, KeyResult, NewTask, Objective, Priority,
         Subtask, Task, TaskDetail, TaskPatch, TaskStatus, WeeklySummary,
     },
     plugins::{read_plugin_item, PluginRegistry, DEFAULT_READ_TIMEOUT_SECS},
-    storage::WorkStore,
+    storage::{StaleTask, WorkStore},
 };
 
 /// Default loopback port for `bitefoundry-workstack serve`.
@@ -58,8 +60,19 @@ struct ApiState {
 }
 
 /// Builds the WorkStack API router WITHOUT security middleware (use for in-process tests or
-/// when the caller applies [`harden_router`] itself).
+/// when the caller applies [`harden_router`] itself). `POST /mcp` serves read-only MCP.
 pub fn raw_http_router(store: WorkStore, config: AppConfig) -> Router {
+    let mcp = http_mcp_config(false, bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS);
+    raw_http_router_with_mcp(store, config, mcp)
+}
+
+/// [`raw_http_router`] with Streamable HTTP MCP (`POST /mcp`) served under `mcp`.
+pub fn raw_http_router_with_mcp(
+    store: WorkStore,
+    config: AppConfig,
+    mcp: McpServerConfig,
+) -> Router {
+    let handler = Arc::new(WorkstackMcpHandler::new(store.clone(), config.clone()));
     let state = ApiState {
         store,
         config: Arc::new(config),
@@ -89,6 +102,7 @@ pub fn raw_http_router(store: WorkStore, config: AppConfig) -> Router {
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/search", get(search))
         .with_state(state)
+        .merge(mcp_router(mcp, handler))
 }
 
 /// Builds the WorkStack API router wrapped in the BiteFoundry security middleware stack.
@@ -104,8 +118,13 @@ pub fn build_http_router(
 ///
 /// Without an explicit token, loopback binds print a one-time generated Bearer token to stderr.
 /// Non-loopback binds are refused by `bitefoundry-serve` unless an explicit token is configured.
-pub async fn serve_http(store: WorkStore, config: AppConfig, opts: &ServeOptions) -> Result<()> {
-    let bound = bind_and_serve(raw_http_router(store, config), opts).await?;
+pub async fn serve_http(
+    store: WorkStore,
+    config: AppConfig,
+    opts: &ServeOptions,
+    mcp: McpServerConfig,
+) -> Result<()> {
+    let bound = bind_and_serve(raw_http_router_with_mcp(store, config, mcp), opts).await?;
     eprintln!(
         "bitefoundry-workstack API listening on http://{}",
         bound.local_addr()
@@ -154,6 +173,8 @@ struct UpdateTaskBody {
     estimate_minutes: Option<Option<i64>>,
     tags: Option<Vec<String>>,
     objective_ids: Option<Vec<String>>,
+    /// Fails with 409 when the task's `updated_at` no longer equals this value.
+    expected_updated_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,8 +323,12 @@ async fn update_task(
 ) -> ApiResult<Json<Task>> {
     let body: UpdateTaskBody = parse_json_body(&headers, &body)?;
     ensure_task(&api.store, &id)?;
+    let expected = body.expected_updated_at.clone();
     let patch = build_task_patch(body, today())?;
-    let task = api.store.update_task(&id, patch).map_err(write_err)?;
+    let task = api
+        .store
+        .update_task_checked(&id, patch, expected.as_deref())
+        .map_err(write_err)?;
     Ok(Json(task))
 }
 
@@ -562,15 +587,10 @@ async fn report(
 
 async fn list_plugins(State(api): State<ApiState>) -> ApiResult<Json<Value>> {
     let counts = api.store.inbox_counts_by_plugin().map_err(read_err)?;
-    let mut registry = PluginRegistry::load(&api.config, &user_plugins_dir());
+    let plugins_dir = user_plugins_dir();
+    let mut registry = PluginRegistry::load(&api.config, &plugins_dir);
     registry.sync_counts(&counts);
-    let plugins = serde_json::to_value(registry.list())
-        .map_err(|err| ApiError::internal(format!("failed to serialize plugins: {err}")))?;
-    let mut result = json!({ "plugins": plugins });
-    if !registry.warnings().is_empty() {
-        result["warnings"] = json!(registry.warnings());
-    }
-    Ok(Json(result))
+    Ok(Json(registry.remote_view(&plugins_dir)))
 }
 
 async fn search(
@@ -759,6 +779,9 @@ fn read_err(err: anyhow::Error) -> ApiError {
 
 fn write_err(err: anyhow::Error) -> ApiError {
     let message = format!("{err:#}");
+    if err.is::<StaleTask>() {
+        return ApiError::conflict(message);
+    }
     // Database and disk failures (locked, I/O, disk full) are the server's, not the request's.
     if err
         .chain()
@@ -1215,6 +1238,91 @@ mod tests {
             empty_req("DELETE", &format!("/api/v1/okr/{obj_id}")),
         )
         .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    fn mcp_req(token: Option<&str>, id: u32, method: &str, params: Value) -> Request<Body> {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:8795")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        req.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_mcp_needs_the_token_and_opt_in_for_writes() {
+        let opts = ServeOptions {
+            token: Some("test-secret".to_string()),
+            ..ServeOptions::loopback(DEFAULT_PORT)
+        };
+        let (_, cfg) = HardenedServeConfig::from_options(&opts).unwrap();
+        let token = Some("test-secret");
+        for allow_write in [false, true] {
+            let store = WorkStore::open_in_memory().unwrap();
+            let mcp = http_mcp_config(allow_write, bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS);
+            let raw = raw_http_router_with_mcp(store.clone(), AppConfig::default(), mcp);
+            let router = harden_router(raw, &cfg);
+
+            let (status, _) = send(&router, mcp_req(None, 1, "initialize", json!({}))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let init = json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            });
+            let (status, body) = send(&router, mcp_req(token, 1, "initialize", init)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["result"]["serverInfo"]["name"],
+                "bitefoundry-workstack"
+            );
+
+            let (_, list) = send(&router, mcp_req(token, 2, "tools/list", json!({}))).await;
+            let tools = list["result"]["tools"].as_array().unwrap();
+            let has = |name: &str| tools.iter().any(|tool| tool["name"] == name);
+            assert!(has("focus") && has("plugins_list"));
+            assert_eq!(has("task_create"), allow_write);
+
+            let call = json!({ "name": "task_create", "arguments": { "title": "From MCP" } });
+            let (_, created) = send(&router, mcp_req(token, 3, "tools/call", call)).await;
+            assert_eq!(created["result"]["isError"], !allow_write, "{created}");
+            assert_eq!(
+                store.list_tasks(None).unwrap().len(),
+                usize::from(allow_write)
+            );
+            let call = json!({ "name": "focus", "arguments": {} });
+            let (_, focus) = send(&router, mcp_req(token, 4, "tools/call", call)).await;
+            assert_eq!(focus["result"]["isError"], false, "{focus}");
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_with_a_stale_expected_updated_at_is_a_conflict() {
+        let (store, router) = test_router();
+        let task = store
+            .create_task(NewTask {
+                title: "Draft".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let uri = format!("/api/v1/tasks/{}", task.id);
+        let mine = json!({ "title": "Mine", "expected_updated_at": task.updated_at });
+        let (status, updated) = send(&router, json_req("PATCH", &uri, mine)).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+
+        let theirs = json!({ "title": "Theirs", "expected_updated_at": task.updated_at });
+        let (status, body) = send(&router, json_req("PATCH", &uri, theirs)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conflict");
+        assert_eq!(store.get_task(&task.id).unwrap().unwrap().title, "Mine");
+
+        let fresh = json!({ "title": "Theirs", "expected_updated_at": updated["updated_at"] });
+        let (status, _) = send(&router, json_req("PATCH", &uri, fresh)).await;
         assert_eq!(status, StatusCode::OK);
     }
 

@@ -253,6 +253,34 @@ impl PluginRegistry {
         &self.warnings
     }
 
+    /// Plugins and warnings as remote clients (HTTP API, MCP) see them: without the host paths
+    /// `source_path` / `bin_path`, and with warnings naming manifests relative to `custom_dir`.
+    pub fn remote_view(&self, custom_dir: &Path) -> serde_json::Value {
+        let plugins: Vec<serde_json::Value> = self
+            .plugins
+            .iter()
+            .map(|status| {
+                let mut value = serde_json::json!(status);
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove("source_path");
+                    fields.remove("bin_path");
+                }
+                value
+            })
+            .collect();
+        let mut view = serde_json::json!({ "plugins": plugins });
+        if !self.warnings.is_empty() {
+            let prefix = format!("{}{}", custom_dir.display(), std::path::MAIN_SEPARATOR);
+            let warnings: Vec<String> = self
+                .warnings
+                .iter()
+                .map(|w| w.replace(&prefix, ""))
+                .collect();
+            view["warnings"] = serde_json::json!(warnings);
+        }
+        view
+    }
+
     /// Toggles a plugin in memory; returns `false` for unknown ids. Persist via
     /// [`AppConfig::set_plugin_enabled`].
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> bool {
@@ -850,6 +878,24 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_view_leaves_out_host_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("broken.toml"), "id = [").unwrap();
+        let registry = PluginRegistry::load(&AppConfig::default(), dir.path());
+        assert!(registry.warnings()[0].contains(&dir.path().display().to_string()));
+
+        let view = registry.remote_view(dir.path());
+        let plugins = view["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), registry.list().len());
+        for plugin in plugins {
+            assert!(plugin.get("source_path").is_none() && plugin.get("bin_path").is_none());
+            assert!(plugin["manifest"]["id"].is_string() && plugin["inbox_count"].is_number());
+        }
+        let warning = view["warnings"][0].as_str().unwrap();
+        assert!(warning.starts_with("broken.toml: "), "{warning}");
+    }
 
     fn builtin(id: &str) -> PluginManifest {
         builtin_manifests()
