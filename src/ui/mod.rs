@@ -633,4 +633,91 @@ mod tests {
             assert!(!screen.contains('\u{7}'), "BEL leaked at {width}x{height}");
         }
     }
+
+    #[test]
+    fn inspector_markdown_is_reparsed_when_its_body_changes() {
+        let md = |state: &AppState| -> String {
+            let lines = state.inspector_md.lines.iter();
+            lines.map(ToString::to_string).collect()
+        };
+        let mut state = demo_state();
+        let mut term = terminal(120, 36);
+        let detail = state.selected_task_detail.as_mut().expect("task");
+        detail.task.detail = "First body".into();
+        render(&mut term, &mut state);
+        assert!(md(&state).contains("First body"));
+
+        let detail = state.selected_task_detail.as_mut().expect("task");
+        detail.task.detail = "Second body".into();
+        let screen = render(&mut term, &mut state);
+        assert!(md(&state).contains("Second body"), "{screen}");
+        assert!(screen.contains("Second body"));
+
+        // The Inbox preview shares the cache and re-parses its own body.
+        press(&mut state, '3');
+        assert!(state.selected_task_detail.is_none());
+        state.inbox[state.inbox_selected].summary = "Inbox preview body".into();
+        let screen = render(&mut term, &mut state);
+        assert!(md(&state).contains("Inbox preview body"));
+        assert!(screen.contains("Inbox preview body"), "{screen}");
+    }
+
+    #[test]
+    fn find_task_index_is_rebuilt_when_a_task_changes_column() {
+        let mut state = demo_state();
+        let id = state.board_tasks[0].first().expect("open task").id.clone();
+        state
+            .store
+            .set_task_status(&id, TaskStatus::Done)
+            .expect("complete");
+        state.reload_all();
+        let (col, row) = state.task_by_id[&id];
+        assert_eq!(col, TaskStatus::Done.col_index());
+        assert_eq!(state.board_tasks[col][row].id, id);
+        assert_eq!(
+            state.find_task(&id).map(|t| t.status),
+            Some(TaskStatus::Done)
+        );
+    }
+
+    #[test]
+    fn scrolled_lists_format_the_rows_they_show() {
+        let mut state = demo_state();
+        let items: Vec<_> = (0..30)
+            .map(|i| crate::models::PulledInboxItem {
+                plugin_id: "obsidian".into(),
+                source_ref: format!("Note{i}.md"),
+                source_url: None,
+                title: format!("Inbox row {i:02}"),
+                summary: String::new(),
+                activity: None,
+            })
+            .collect();
+        state
+            .store
+            .upsert_plugin_inbox_items(&items)
+            .expect("insert inbox items");
+        state.reload_all();
+        // Below the Inspector breakpoint, so only the list itself can show the selected row.
+        let mut term = terminal(90, 16);
+
+        state.set_view(ActiveView::Inbox);
+        state.inbox_selected = state.inbox.len() - 1;
+        let screen = render(&mut term, &mut state);
+        let last = state.inbox[state.inbox_selected].title.clone();
+        assert!(state.inbox_offset > 0, "{screen}");
+        assert!(screen.contains(&last), "{last} missing:\n{screen}");
+
+        state.set_view(ActiveView::Objectives);
+        state.obj_selected = state.obj_rows.len() - 1;
+        let screen = render(&mut term, &mut state);
+        let needle = match state.obj_rows.last().expect("objective rows") {
+            state::ObjTreeRow::Objective { id } => id.clone(),
+            state::ObjTreeRow::KeyResult { kr_id, .. } => kr_id.clone(),
+            state::ObjTreeRow::Task { task_id, .. } => task_id.clone(),
+            state::ObjTreeRow::UnalignedHeader => "Unaligned".into(),
+        };
+        assert!(state.obj_offset > 0, "{screen}");
+        assert!(screen.contains(&needle), "{needle} missing:\n{screen}");
+    }
 }

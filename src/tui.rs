@@ -15,13 +15,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bitefoundry_tui_chrome::{
     draw_synchronized, event_invalidates_hitmap, install_panic_hook, next_loop_deadline,
-    open_resilient_terminal, run_with_suspended_tui, EventReader, FramePacer, IconSet,
+    open_resilient_stdout, run_with_suspended_tui, EventReader, FramePacer, IconSet,
     PasteBurstDetector, TermEventBacklog, TerminalGuard, TerminalOptions, BATCH_EVENT_CAP,
     BATCH_TIME_CAP, WHICH_KEY_TIMEOUT,
 };
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::Event;
 use ratatui::Terminal;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep_until, Instant as TokioInstant};
 
@@ -61,7 +62,7 @@ pub async fn run_tui(store: WorkStore, config: AppConfig, opts: TuiLaunchOptions
     install_panic_hook();
     let guard = TerminalGuard::enter_with_options(TerminalOptions::default())
         .context("failed to enter the terminal UI")?;
-    let terminal = open_resilient_terminal(io::stdout());
+    let terminal = open_resilient_stdout();
     let terminal = terminal.context("failed to open the terminal")?;
     let (event_tx, events) = unbounded_channel();
     let reader = EventReader::spawn(move |event| event_tx.send(event).is_ok())
@@ -146,7 +147,6 @@ struct PullDone {
     registry: PluginRegistry,
     reports: Vec<PullReport>,
     only: Option<String>,
-    error: Option<String>,
 }
 
 /// Outcome of a background in-app reader fetch, applied on the UI thread.
@@ -365,20 +365,18 @@ fn spawn_read(state: &mut AppState, req: PendingRead, tx: UnboundedSender<ReadDo
     let request_id = req.request_id;
     let plugin_id = req.plugin_id.clone();
     let source_ref = req.source_ref.clone();
+    let runtime = Handle::current();
     let spawned = thread::Builder::new()
         .name("workstack-read".to_string())
         .spawn(move || {
-            let result = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime
-                    .block_on(read_plugin_item(
-                        &manifest,
-                        &req.source_ref,
-                        DEFAULT_READ_TIMEOUT_SECS,
-                    ))
-                    .map_err(|err| format!("{err:#}")),
+            // As a runtime task, a read still running at quit is cancelled with the runtime
+            // instead of panicking this thread on the shut-down timer.
+            let item_ref = req.source_ref.clone();
+            let read = runtime.spawn(async move {
+                read_plugin_item(&manifest, &item_ref, DEFAULT_READ_TIMEOUT_SECS).await
+            });
+            let result = match runtime.block_on(read) {
+                Ok(read) => read.map_err(|err| format!("{err:#}")),
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(ReadDone {
@@ -393,16 +391,17 @@ fn spawn_read(state: &mut AppState, req: PendingRead, tx: UnboundedSender<ReadDo
     }
 }
 
-/// Runs `pull_all_into_store` on a worker thread with its own runtime so slow app CLIs never
-/// block input or rendering.
+/// Runs `pull_all_into_store` on a worker thread (driven by the app runtime) so slow app CLIs
+/// never block input or rendering.
 fn spawn_pull(state: &mut AppState, only: Option<String>, tx: UnboundedSender<PullDone>) {
     let store = state.store.clone();
     let config = state.config.clone();
     let workspace = state.workspace.clone();
+    let runtime = Handle::current();
     let spawned = thread::Builder::new()
         .name("workstack-pull".to_string())
         .spawn(move || {
-            let done = run_pull(&store, &config, workspace, only);
+            let done = run_pull(&runtime, &store, &config, workspace, only);
             let _ = tx.send(done);
         });
     if let Err(err) = spawned {
@@ -414,34 +413,20 @@ fn spawn_pull(state: &mut AppState, only: Option<String>, tx: UnboundedSender<Pu
 }
 
 fn run_pull(
+    runtime: &Handle,
     store: &WorkStore,
     config: &AppConfig,
     workspace: String,
     only: Option<String>,
 ) -> PullDone {
     let mut registry = PluginRegistry::load(config, &user_plugins_dir());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    match runtime {
-        Ok(runtime) => {
-            let pull = pull_all_into_store(&mut registry, store, only.as_deref());
-            let reports = runtime.block_on(pull);
-            PullDone {
-                workspace,
-                registry,
-                reports,
-                only,
-                error: None,
-            }
-        }
-        Err(err) => PullDone {
-            workspace,
-            registry,
-            reports: Vec::new(),
-            only,
-            error: Some(err.to_string()),
-        },
+    let pull = pull_all_into_store(&mut registry, store, only.as_deref());
+    let reports = runtime.block_on(pull);
+    PullDone {
+        workspace,
+        registry,
+        reports,
+        only,
     }
 }
 
@@ -450,13 +435,7 @@ fn apply_pull(state: &mut AppState, done: PullDone) {
         // Finished after a workspace switch: its registry and counts belong elsewhere.
         return;
     }
-    match done.error {
-        None => state.finish_pull(done.registry, &done.reports, done.only),
-        Some(err) => {
-            state.plugin_pull_in_flight = false;
-            state.toasts.error(format!("App pull failed: {err}"));
-        }
-    }
+    state.finish_pull(done.registry, &done.reports, done.only);
 }
 
 /// Opens (or creates) another workspace database and swaps it in, keeping the layout.

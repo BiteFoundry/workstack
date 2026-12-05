@@ -261,6 +261,8 @@ struct Out {
     obj_offset: usize,
     review_scroll: usize,
     inspector_scroll: usize,
+    /// Inspector Markdown re-parsed this frame (`None` when the cached lines were reused).
+    inspector_md: Option<ReaderLines>,
 }
 
 impl Out {
@@ -275,6 +277,7 @@ impl Out {
             obj_offset: state.obj_offset,
             review_scroll: state.review_scroll,
             inspector_scroll: state.inspector_scroll,
+            inspector_md: None,
         }
     }
 
@@ -288,6 +291,9 @@ impl Out {
         state.obj_offset = self.obj_offset;
         state.review_scroll = self.review_scroll;
         state.inspector_scroll = self.inspector_scroll;
+        if let Some(md) = self.inspector_md {
+            state.inspector_md = md;
+        }
         // A resize can hide the rail; never leave keyboard focus on an invisible pane.
         if state.pane_rects.sidebar.width == 0 && state.pane_focus == PaneFocus::Sidebar {
             state.pane_focus = PaneFocus::Main;
@@ -777,18 +783,7 @@ fn paint_rows(
         return (spec.offset, None);
     }
     let viewport = usize::from(area.height);
-    let total = rows.len();
-    let mut offset = spec.offset.min(total.saturating_sub(viewport));
-    if let Some(sel) = spec.selected {
-        if let Some(first) = rows.iter().position(|r| r.item == Some(sel)) {
-            offset = selection_offset(first, total, viewport, offset);
-            if let Some(last) = rows.iter().rposition(|r| r.item == Some(sel)) {
-                if last >= offset + viewport {
-                    offset = (last + 1).saturating_sub(viewport).min(first);
-                }
-            }
-        }
-    }
+    let offset = list_offset(rows, spec, viewport);
     let text_x = area.x.saturating_add(2);
     let text_w = area.width.saturating_sub(3);
     for (idx, row) in rows.iter().enumerate().skip(offset).take(viewport) {
@@ -815,13 +810,67 @@ fn paint_rows(
             hits.push(rect, target(item));
         }
     }
-    let geom = (total > viewport).then(|| {
+    (offset, paint_scrollbar(buf, area, rows.len(), offset, ctx))
+}
+
+/// First row [`paint_rows`] shows: `spec.offset` clamped, then moved to keep the selection visible.
+fn list_offset(rows: &[Row], spec: ListSpec, viewport: usize) -> usize {
+    let total = rows.len();
+    let mut offset = spec.offset.min(total.saturating_sub(viewport));
+    if let Some(sel) = spec.selected {
+        if let Some(first) = rows.iter().position(|r| r.item == Some(sel)) {
+            offset = selection_offset(first, total, viewport, offset);
+            if let Some(last) = rows.iter().rposition(|r| r.item == Some(sel)) {
+                if last >= offset + viewport {
+                    offset = (last + 1).saturating_sub(viewport).min(first);
+                }
+            }
+        }
+    }
+    offset
+}
+
+/// Right-edge scrollbar when `total` lines overflow `area`.
+fn paint_scrollbar(
+    buf: &mut Buffer,
+    area: Rect,
+    total: usize,
+    offset: usize,
+    ctx: &Ctx<'_>,
+) -> Option<ScrollbarGeom> {
+    let viewport = usize::from(area.height);
+    (total > viewport).then(|| {
         let track = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
         let geom = ScrollbarGeom::new(track, total, viewport, offset);
         render_scrollbar(buf, geom, ctx.brand(), ctx.subtle(), ctx.scrollbar_mode());
         geom
-    });
-    (offset, geom)
+    })
+}
+
+/// [`paint_rows`] for cached, non-selectable lines: paints only the visible window, cloning nothing.
+fn paint_lines(
+    buf: &mut Buffer,
+    area: Rect,
+    lines: &[Line<'_>],
+    offset: usize,
+    ctx: &Ctx<'_>,
+) -> (usize, Option<ScrollbarGeom>) {
+    let area = area.intersection(buf.area);
+    if area.width < 3 || area.height == 0 {
+        return (offset, None);
+    }
+    let offset = offset.min(lines.len().saturating_sub(usize::from(area.height)));
+    let visible = lines.iter().skip(offset).take(usize::from(area.height));
+    for (dy, line) in (0u16..).zip(visible) {
+        let y = area.y.saturating_add(dy);
+        buf.set_line(
+            area.x.saturating_add(2),
+            y,
+            line,
+            area.width.saturating_sub(3),
+        );
+    }
+    (offset, paint_scrollbar(buf, area, lines.len(), offset, ctx))
 }
 
 fn put_right(buf: &mut Buffer, row: Rect, text: &str, style: Style) {
@@ -1591,35 +1640,13 @@ fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         area.height.saturating_sub(3),
     );
     let width = usize::from(list.width.saturating_sub(3));
-    let mut rows = Vec::with_capacity(state.inbox.len() * 2);
-    for (idx, item) in state.inbox.iter().enumerate() {
-        let (_, name) = state.plugin_label(&item.plugin_id);
-        let (dot, dot_style) = ctx.app_dot(&item.plugin_id);
-        let app_tag = clean(&name);
-        let right = vec![Span::styled(app_tag.clone(), ctx.subtle())];
-        let dot_w = UnicodeWidthStr::width(dot.as_str()) + 2;
-        let budget = width.saturating_sub(dot_w + app_tag.width() + 2).max(8);
-        let title = ctx.truncate(&sanitize_terminal_inline(&item.title), budget);
-        let left = vec![
-            Span::styled(dot, dot_style),
-            Span::raw(" "),
-            Span::styled(title, ctx.text()),
-        ];
-        rows.push(Row {
-            item: Some(idx),
-            line: with_right(left, right, width),
-        });
-        let mut second = vec![Span::raw("  "), Span::styled(item.id.clone(), ctx.subtle())];
-        let summary = clean(&item.summary);
-        if !summary.trim().is_empty() {
-            second.push(Span::styled(ctx.sep(), ctx.subtle()));
-            second.push(Span::styled(summary, ctx.muted()));
-        }
-        if item.source_url.is_some() {
-            second.push(Span::styled(format!(" {}", ctx.icons.link), ctx.subtle()));
-        }
-        rows.push(Row::item(idx, second));
-    }
+    // Two blank placeholders per item keep scrolling exact; only visible rows get formatted.
+    let mut rows: Vec<Row> = (0..state.inbox.len() * 2)
+        .map(|i| Row {
+            item: Some(i / 2),
+            line: Line::default(),
+        })
+        .collect();
     if rows.is_empty() {
         rows.push(Row::text(
             format!("{} Inbox zero", ctx.icons.success),
@@ -1635,6 +1662,39 @@ fn draw_inbox(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out
         focused: state.pane_focus == PaneFocus::Main,
         offset: state.inbox_offset,
     };
+    let viewport = usize::from(list.intersection(buf.area).height);
+    let first = list_offset(&rows, spec, viewport);
+    let paired = rows
+        .iter_mut()
+        .zip(state.inbox.iter().flat_map(|item| [item, item]));
+    for (i, (row, item)) in paired.enumerate().skip(first).take(viewport) {
+        row.line = if i % 2 == 0 {
+            let (_, name) = state.plugin_label(&item.plugin_id);
+            let (dot, dot_style) = ctx.app_dot(&item.plugin_id);
+            let app_tag = clean(&name);
+            let right = vec![Span::styled(app_tag.clone(), ctx.subtle())];
+            let dot_w = UnicodeWidthStr::width(dot.as_str()) + 2;
+            let budget = width.saturating_sub(dot_w + app_tag.width() + 2).max(8);
+            let title = ctx.truncate(&sanitize_terminal_inline(&item.title), budget);
+            let left = vec![
+                Span::styled(dot, dot_style),
+                Span::raw(" "),
+                Span::styled(title, ctx.text()),
+            ];
+            with_right(left, right, width)
+        } else {
+            let mut second = vec![Span::raw("  "), Span::styled(item.id.clone(), ctx.subtle())];
+            let summary = clean(&item.summary);
+            if !summary.trim().is_empty() {
+                second.push(Span::styled(ctx.sep(), ctx.subtle()));
+                second.push(Span::styled(summary, ctx.muted()));
+            }
+            if item.source_url.is_some() {
+                second.push(Span::styled(format!(" {}", ctx.icons.link), ctx.subtle()));
+            }
+            Line::from(second)
+        };
+    }
     let hits = &mut out.hits;
     let (offset, geom) = paint_rows(buf, list, &rows, spec, ctx, hits, HitTarget::InboxRow);
     out.inbox_offset = offset;
@@ -1825,13 +1885,11 @@ fn review_rows(state: &AppState, ctx: &Ctx<'_>) -> Vec<Row> {
 fn draw_objectives(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>, out: &mut Out) {
     let width = usize::from(area.width.saturating_sub(3));
     let show_bar = width >= 44;
-    let mut rows: Vec<Row> = state
-        .obj_rows
-        .iter()
-        .enumerate()
-        .map(|(idx, row)| Row {
+    // Blank placeholders keep every row's item for scrolling; only visible rows get formatted.
+    let mut rows: Vec<Row> = (0..state.obj_rows.len())
+        .map(|idx| Row {
             item: Some(idx),
-            line: obj_row_line(state, row, ctx, width, show_bar),
+            line: Line::default(),
         })
         .collect();
     if rows.is_empty() {
@@ -1850,6 +1908,16 @@ fn draw_objectives(buf: &mut Buffer, area: Rect, state: &AppState, ctx: &Ctx<'_>
         focused: state.pane_focus == PaneFocus::Main,
         offset: state.obj_offset,
     };
+    let viewport = usize::from(area.intersection(buf.area).height);
+    let first = list_offset(&rows, spec, viewport);
+    let visible = rows
+        .iter_mut()
+        .zip(&state.obj_rows)
+        .skip(first)
+        .take(viewport);
+    for (row, tree_row) in visible {
+        row.line = obj_row_line(state, tree_row, ctx, width, show_bar);
+    }
     let (offset, geom) = paint_rows(
         buf,
         area,
@@ -2204,16 +2272,11 @@ fn draw_task_detail(
                 ]
             } else {
                 let md_width = body.width.saturating_sub(2);
-                let html = ctx.theme.to_html_theme();
-                render_markdown(
-                    &sanitize_terminal_text(&task.detail),
-                    md_width,
-                    &html,
-                    false,
-                )
-                .into_iter()
-                .map(|line| Row { item: None, line })
-                .collect()
+                let lines = inspector_markdown(state, out, &task.detail, md_width, ctx);
+                let (offset, geom) = paint_lines(buf, body, lines, state.inspector_scroll, ctx);
+                out.inspector_scroll = offset;
+                out.rects.inspector_scrollbar = geom;
+                return;
             }
         }
         InspectorTab::Steps => {
@@ -2359,16 +2422,15 @@ fn draw_context_detail(
                     .get(&(item.plugin_id.clone(), item.source_ref.clone()))
                     .map(String::as_str);
                 let body_text = cached.unwrap_or(&item.summary);
-                let clean_body = sanitize_terminal_text(body_text);
-                if clean_body.trim().is_empty() {
+                if body_text.trim().is_empty() {
                     rows.push(Row::text(
                         "Press Enter to read this page inside WorkStack.",
                         ctx.muted(),
                     ));
                 } else {
                     let md_width = inner.width.saturating_sub(2);
-                    let html = ctx.theme.to_html_theme();
-                    for line in render_markdown(&clean_body, md_width, &html, false) {
+                    for line in inspector_markdown(state, out, body_text, md_width, ctx) {
+                        let line = line.clone();
                         rows.push(Row { item: None, line });
                     }
                 }
@@ -3150,23 +3212,8 @@ fn draw_reader_modal(
                 lines: render_markdown(&clean_body, md_width, &html, false),
             };
         }
-        let rows: Vec<Row> = reader
-            .rendered
-            .lines
-            .iter()
-            .map(|line| Row {
-                item: None,
-                line: line.clone(),
-            })
-            .collect();
-        let spec = ListSpec {
-            selected: None,
-            focused: true,
-            offset: reader.scroll,
-        };
-        let (offset, geom) = paint_rows(buf, body_rect, &rows, spec, ctx, hits, |_| {
-            HitTarget::ModalRow(0)
-        });
+        let lines = &reader.rendered.lines;
+        let (offset, geom) = paint_lines(buf, body_rect, lines, reader.scroll, ctx);
         reader.scroll = offset;
         scrollbar = geom;
     }
@@ -3235,4 +3282,26 @@ fn body_hash(body: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     body.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Inspector Markdown parsed once per `(width, theme, body)`, like the Reader; a fresh parse
+/// reaches `AppState` through `out`.
+fn inspector_markdown<'a>(
+    state: &'a AppState,
+    out: &'a mut Out,
+    body: &str,
+    md_width: u16,
+    ctx: &Ctx<'_>,
+) -> &'a [Line<'static>] {
+    let key = (md_width, ctx.theme.theme_id.clone(), body_hash(body));
+    if state.inspector_md.key.as_ref() == Some(&key) {
+        return &state.inspector_md.lines;
+    }
+    let html = ctx.theme.to_html_theme();
+    let lines = render_markdown(&sanitize_terminal_text(body), md_width, &html, false);
+    let rendered = out.inspector_md.insert(ReaderLines {
+        key: Some(key),
+        lines,
+    });
+    &rendered.lines
 }
