@@ -2,7 +2,7 @@
 source: tests/tui_snapshots.rs
 expression: screen
 ---
-▎ Reader · C-0007                                                 Esc
+▎ Reader · C-0007                                                Esc
 
   Quarterly planning notes
   ● Outlook · C-0007 · inbox · snapshot-ref
