@@ -458,6 +458,7 @@ pub fn seed_demo_workspace(store: &WorkStore, today: NaiveDate) -> Result<()> {
     store.set_worklog_created_at(checkpoint.id, &stamp(today, "10:45"))?;
 
     // --- Unified plugin inbox ---------------------------------------------------------------
+    let note = format!("Daily/{}.md", day(-2));
     store.upsert_plugin_inbox_items(&[
         inbox(
             "outlook",
@@ -489,10 +490,10 @@ pub fn seed_demo_workspace(store: &WorkStore, today: NaiveDate) -> Result<()> {
         ),
         inbox(
             "obsidian",
-            "Daily/2026-12-03.md::주간 회고: 딥워크 블록 3개 이상 확보",
+            &format!("{note}::주간 회고: 딥워크 블록 3개 이상 확보"),
             None,
             "주간 회고: 딥워크 블록 3개 이상 확보",
-            "Daily Note · Daily/2026-12-03.md:14",
+            &format!("Daily Note · {note}:14"),
         ),
         inbox(
             "atlassian",

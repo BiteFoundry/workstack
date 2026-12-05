@@ -13,7 +13,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use bitefoundry_mcp::DEFAULT_MAX_OUTPUT_CHARS;
 use bitefoundry_runtime::{
-    sanitize_terminal_inline, sanitize_terminal_text,
+    read_required_text_input, read_text_input, sanitize_terminal_inline, sanitize_terminal_text,
     updater::{check_or_apply_update, UpdaterConfig},
     write_atomic_no_follow,
 };
@@ -31,12 +31,12 @@ use crate::{
         quick_add::{format_minutes, parse_due_token},
         render_daily_markdown, render_task_context_markdown, render_weekly_markdown,
     },
-    mcp::run_mcp,
+    mcp::{http_mcp_config, run_mcp},
     models::{
         CheckpointMeta, FocusItem, InboxItem, InboxStatus, NewTask, ObjectiveWithKrs, Priority,
         Subtask, Task, TaskDetail, TaskPatch, TaskStatus, WorklogEntry,
     },
-    plugins::{pull_all_into_store, PluginRegistry},
+    plugins::{pull_all_into_store, resolve_program, PluginRegistry},
     serve::{serve_http, DEFAULT_PORT},
     shell_alias::{run_alias_command, AliasCommand},
     storage::{seed_demo_workspace, WorkStore},
@@ -146,8 +146,11 @@ pub enum Command {
     },
     /// Add a worklog note, optionally tied to a task with minutes spent
     Log {
-        /// Worklog text
-        text: String,
+        /// Worklog text (or --text-file)
+        text: Option<String>,
+        /// Read the worklog text from this file (`-` reads stdin)
+        #[arg(long, value_name = "PATH")]
+        text_file: Option<PathBuf>,
         /// Task ID this work belongs to
         #[arg(long)]
         task: Option<String>,
@@ -162,8 +165,11 @@ pub enum Command {
     Checkpoint {
         /// Task ID
         task_id: String,
-        /// One-line summary
-        summary: String,
+        /// One-line summary (or --summary-file)
+        summary: Option<String>,
+        /// Read the summary from this file (`-` reads stdin)
+        #[arg(long, value_name = "PATH")]
+        summary_file: Option<PathBuf>,
         /// Completed item (repeatable)
         #[arg(long)]
         done: Vec<String>,
@@ -237,6 +243,12 @@ pub enum Command {
         /// Serve loopback without any token (loopback binds only)
         #[arg(long)]
         allow_keyless: bool,
+        /// Let HTTP MCP clients (`POST /mcp`) list and call write tools (default: read-only)
+        #[arg(long)]
+        mcp_allow_write: bool,
+        /// Maximum characters of HTTP MCP tool output before it is truncated
+        #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_OUTPUT_CHARS)]
+        mcp_max_output_chars: usize,
     },
     /// Run the stdio MCP server
     Mcp {
@@ -287,6 +299,9 @@ pub enum TasksCommand {
         /// Markdown details
         #[arg(long)]
         detail: Option<String>,
+        /// Read the Markdown details from this file (`-` reads stdin)
+        #[arg(long, value_name = "PATH")]
+        detail_file: Option<PathBuf>,
         /// Priority (P0..P3), overrides `!P1` shorthand
         #[arg(long)]
         priority: Option<String>,
@@ -307,6 +322,9 @@ pub enum TasksCommand {
         /// New Markdown details
         #[arg(long)]
         detail: Option<String>,
+        /// Read the new Markdown details from this file (`-` reads stdin)
+        #[arg(long, value_name = "PATH")]
+        detail_file: Option<PathBuf>,
         /// New priority (P0..P3)
         #[arg(long)]
         priority: Option<String>,
@@ -445,8 +463,11 @@ pub enum InboxCommand {
         /// Item title
         title: String,
         /// Summary text
-        #[arg(long, default_value = "")]
-        summary: String,
+        #[arg(long)]
+        summary: Option<String>,
+        /// Read the summary from this file (`-` reads stdin)
+        #[arg(long, value_name = "PATH")]
+        summary_file: Option<PathBuf>,
         /// Source URL
         #[arg(long)]
         url: Option<String>,
@@ -575,12 +596,13 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::Log {
             text,
+            text_file,
             task,
             minutes,
             day,
         } => cmd_log(
             &Session::open(globals)?,
-            &text,
+            &read_required_text_input(text.as_deref(), text_file.as_deref(), "worklog text")?,
             task.as_deref(),
             minutes,
             day.as_deref(),
@@ -588,6 +610,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Checkpoint {
             task_id,
             summary,
+            summary_file,
             done,
             next,
             blocker,
@@ -598,6 +621,11 @@ pub async fn run(cli: Cli) -> Result<()> {
                 next,
                 blockers: blocker,
             };
+            let summary = read_required_text_input(
+                summary.as_deref(),
+                summary_file.as_deref(),
+                "checkpoint summary",
+            )?;
             cmd_checkpoint(
                 &Session::open(globals)?,
                 &task_id,
@@ -628,6 +656,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             token,
             allow_origin,
             allow_keyless,
+            mcp_allow_write,
+            mcp_max_output_chars,
         } => {
             let session = Session::open(globals)?;
             let opts = ServeOptions {
@@ -637,7 +667,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                 allowed_origins: allow_origin,
                 ..ServeOptions::loopback(port)
             };
-            serve_http(session.store, session.config, &opts).await
+            let mcp = http_mcp_config(mcp_allow_write, mcp_max_output_chars);
+            serve_http(session.store, session.config, &opts, mcp).await
         }
         Command::Mcp {
             read_only,
@@ -771,10 +802,12 @@ fn cmd_tasks(s: &Session, cmd: TasksCommand) -> Result<()> {
         TasksCommand::Add {
             text,
             detail,
+            detail_file,
             priority,
             due,
             goal,
         } => {
+            let detail = read_text_input(detail.as_deref(), detail_file.as_deref())?;
             let new = build_new_task(
                 &text,
                 detail,
@@ -790,10 +823,12 @@ fn cmd_tasks(s: &Session, cmd: TasksCommand) -> Result<()> {
             id,
             title,
             detail,
+            detail_file,
             priority,
             due,
             goal,
         } => {
+            let detail = read_text_input(detail.as_deref(), detail_file.as_deref())?;
             let patch = build_task_patch(
                 title,
                 detail,
@@ -1022,8 +1057,11 @@ async fn cmd_inbox(s: &Session, cmd: InboxCommand) -> Result<()> {
         InboxCommand::Add {
             title,
             summary,
+            summary_file,
             url,
         } => {
+            let summary = read_text_input(summary.as_deref(), summary_file.as_deref())?;
+            let summary = summary.unwrap_or_default();
             let item = s.store.add_manual_inbox(&title, &summary, url.as_deref())?;
             emit(s, &item, || format!("Captured {}", inbox_line(&item)))
         }
@@ -1422,8 +1460,7 @@ async fn cmd_report(
             obsidian_error = Some(format!("{err:#}"));
             if saved_to.is_none() {
                 let fallback = default_report_path(kind, day);
-                write_atomic_no_follow(&fallback, markdown.as_bytes())
-                    .with_context(|| format!("failed to write report: {}", fallback.display()))?;
+                write_report_file(&fallback, &markdown)?;
                 saved_to = Some(fallback);
             }
         }
@@ -1464,22 +1501,20 @@ async fn cmd_report(
 }
 
 async fn append_to_obsidian_daily(markdown: &str) -> Result<()> {
-    let run = tokio::process::Command::new(OBSIDIAN_BIN)
-        .arg("daily")
-        .arg(format!("--append={markdown}"))
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let timeout = std::time::Duration::from_secs(OBSIDIAN_TIMEOUT_SECS);
-    let output = match tokio::time::timeout(timeout, run).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => {
-            bail!("`{OBSIDIAN_BIN}` is not installed or not on PATH")
-        }
-        Ok(Err(err)) => {
-            return Err(err).with_context(|| format!("failed to launch `{OBSIDIAN_BIN}`"));
-        }
-        Err(_) => bail!("`{OBSIDIAN_BIN}` did not finish within {OBSIDIAN_TIMEOUT_SECS}s"),
+    append_to_obsidian_daily_with(&resolve_program(OBSIDIAN_BIN), markdown).await
+}
+
+/// Appends `markdown` to today's daily note through `program`. `daily --help` is read first:
+/// releases that list `--append-file` get the report on stdin (`--append-file -`), older ones as
+/// `--append=<markdown>`. The append runs once; a timeout, write error or failed exit is
+/// reported, never retried, so the note cannot receive the report twice.
+async fn append_to_obsidian_daily_with(program: &str, markdown: &str) -> Result<()> {
+    let help = run_obsidian(program, &["daily", "--help"], None).await?;
+    let output = if String::from_utf8_lossy(&help.stdout).contains("--append-file") {
+        run_obsidian(program, &["daily", "--append-file", "-"], Some(markdown)).await?
+    } else {
+        let append = format!("--append={markdown}");
+        run_obsidian(program, &["daily", &append], None).await?
     };
     if output.status.success() {
         return Ok(());
@@ -1496,6 +1531,49 @@ async fn append_to_obsidian_daily(markdown: &str) -> Result<()> {
     )
 }
 
+/// Runs `program args` within the Obsidian timeout, writing `input` (if any) to its stdin.
+async fn run_obsidian(
+    program: &str,
+    args: &[&str],
+    input: Option<&str>,
+) -> Result<std::process::Output> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = match tokio::process::Command::new(program)
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!("`{OBSIDIAN_BIN}` is not installed or not on PATH")
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to launch `{OBSIDIAN_BIN}`"));
+        }
+    };
+    let stdin = child.stdin.take();
+    let run = async move {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            stdin.write_all(input.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    };
+    let timeout = std::time::Duration::from_secs(OBSIDIAN_TIMEOUT_SECS);
+    match tokio::time::timeout(timeout, run).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err(err).with_context(|| format!("failed to run `{OBSIDIAN_BIN}`")),
+        Err(_) => bail!("`{OBSIDIAN_BIN}` did not finish within {OBSIDIAN_TIMEOUT_SECS}s"),
+    }
+}
+
 fn default_report_path(kind: ReportKind, day: NaiveDate) -> PathBuf {
     config::data_dir()
         .join("reports")
@@ -1503,11 +1581,8 @@ fn default_report_path(kind: ReportKind, day: NaiveDate) -> PathBuf {
 }
 
 fn write_report_file(path: &Path, markdown: &str) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory: {}", parent.display()))?;
-    }
-    fs::write(path, markdown).with_context(|| format!("failed to write report: {}", path.display()))
+    write_atomic_no_follow(path, markdown.as_bytes())
+        .with_context(|| format!("failed to write report: {}", path.display()))
 }
 
 fn cmd_context(s: &Session, id: &str, md: bool) -> Result<()> {
@@ -1581,10 +1656,11 @@ impl DbReport {
 }
 
 fn db_counts(store: &WorkStore) -> Result<DbCounts> {
+    let (tasks, objectives, inbox) = store.doctor_counts()?;
     Ok(DbCounts {
-        tasks: store.list_tasks(None)?.len(),
-        objectives: store.list_objectives()?.len(),
-        inbox: store.list_inbox(None, false)?.len(),
+        tasks,
+        objectives,
+        inbox,
     })
 }
 
@@ -2225,6 +2301,7 @@ mod tests {
                     priority,
                     due,
                     goal,
+                    ..
                 },
         }) = cli.command
         else {
@@ -2335,8 +2412,12 @@ mod tests {
         assert!(matches!(
             parse(&["inbox", "add", "Follow up"]).command,
             Some(Command::Inbox {
-                cmd: InboxCommand::Add { ref summary, url: None, .. }
-            }) if summary.is_empty()
+                cmd: InboxCommand::Add {
+                    summary: None,
+                    url: None,
+                    ..
+                }
+            })
         ));
         assert!(matches!(
             parse(&["inbox", "pull"]).command,
@@ -2410,12 +2491,13 @@ mod tests {
             next,
             blocker,
             day,
+            ..
         }) = cli.command
         else {
             panic!("expected checkpoint");
         };
         assert_eq!(task_id, "T-0003");
-        assert_eq!(summary, "Wired storage");
+        assert_eq!(summary.as_deref(), Some("Wired storage"));
         assert_eq!(done, ["schema", "fts"]);
         assert_eq!(next, ["tui"]);
         assert_eq!(blocker, ["review"]);
@@ -2456,8 +2538,29 @@ mod tests {
     fn server_plugin_and_maintenance_commands_parse_with_defaults() {
         assert!(matches!(
             parse(&["serve"]).command,
-            Some(Command::Serve { ref host, port, token: None, ref allow_origin, allow_keyless: false })
-                if host == "127.0.0.1" && port == DEFAULT_PORT && allow_origin.is_empty()
+            Some(Command::Serve {
+                ref host,
+                port,
+                token: None,
+                ref allow_origin,
+                allow_keyless: false,
+                mcp_allow_write: false,
+                mcp_max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
+            }) if host == "127.0.0.1" && port == DEFAULT_PORT && allow_origin.is_empty()
+        ));
+        assert!(matches!(
+            parse(&[
+                "serve",
+                "--mcp-allow-write",
+                "--mcp-max-output-chars",
+                "5000"
+            ])
+            .command,
+            Some(Command::Serve {
+                mcp_allow_write: true,
+                mcp_max_output_chars: 5000,
+                ..
+            })
         ));
         assert!(matches!(
             parse(&[
@@ -2631,6 +2734,123 @@ mod tests {
 
         assert_eq!(truncate_chars("short", 10), "short");
         assert_eq!(truncate_chars("한국어 요약 텍스트", 5), "한국어 …");
+    }
+
+    #[test]
+    fn long_text_options_accept_a_file_or_stdin() {
+        assert!(matches!(
+            parse(&["log", "--text-file", "-"]).command,
+            Some(Command::Log { text: None, text_file: Some(ref f), .. }) if f.as_os_str() == "-"
+        ));
+        assert!(matches!(
+            parse(&["checkpoint", "T-0001", "--summary-file", "notes.md"]).command,
+            Some(Command::Checkpoint {
+                summary: None,
+                summary_file: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["tasks", "add", "Write spec", "--detail-file", "spec.md"]).command,
+            Some(Command::Tasks {
+                cmd: TasksCommand::Add {
+                    detail: None,
+                    detail_file: Some(_),
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            parse(&["tasks", "update", "T-0001", "--detail-file", "-"]).command,
+            Some(Command::Tasks {
+                cmd: TasksCommand::Update {
+                    detail_file: Some(_),
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            parse(&["inbox", "add", "Follow up", "--summary-file", "-"]).command,
+            Some(Command::Inbox {
+                cmd: InboxCommand::Add {
+                    summary: None,
+                    summary_file: Some(_),
+                    ..
+                }
+            })
+        ));
+    }
+
+    /// A stand-in `bitefoundry-obsidian` whose `daily --help` lists `help_flag`. Every other call
+    /// appends its first three arguments to `calls.txt`, saves its stdin as `stdin.txt` and exits
+    /// with `code`.
+    fn mock_obsidian(dir: &Path, help_flag: &str, code: i32) -> String {
+        let calls = dir.join("calls.txt").display().to_string();
+        let stdin = dir.join("stdin.txt").display().to_string();
+        #[cfg(windows)]
+        let (path, script) = (
+            dir.join("obsidian.cmd"),
+            format!(
+                "@echo off\r\nif \"%~2\"==\"--help\" (\r\n  echo       {help_flag}  Text to append\r\n  \
+                 exit /b 0\r\n)\r\n>>\"{calls}\" echo [%~1] [%~2] [%~3]\r\n\
+                 findstr \"^\" > \"{stdin}\"\r\nexit /b {code}\r\n"
+            ),
+        );
+        #[cfg(not(windows))]
+        let (path, script) = (
+            dir.join("obsidian"),
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = --help ]; then echo '      {help_flag}  Text to append'; \
+                 exit 0; fi\necho \"[$1] [$2] [$3]\" >> '{calls}'\ncat > '{stdin}'\nexit {code}\n"
+            ),
+        );
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path.display().to_string()
+    }
+
+    fn mock_calls(dir: &Path) -> (Vec<String>, String) {
+        let calls = fs::read_to_string(dir.join("calls.txt")).unwrap_or_default();
+        let stdin = fs::read_to_string(dir.join("stdin.txt")).unwrap_or_default();
+        (calls.lines().map(str::to_string).collect(), stdin)
+    }
+
+    #[tokio::test]
+    async fn obsidian_handoff_follows_the_installed_release_and_never_resends() {
+        let report = "## Daily review\n- shipped 한글 note\n";
+
+        // 0.8+ lists --append-file: the report goes through stdin, in one call.
+        let new = tempfile::tempdir().unwrap();
+        let program = mock_obsidian(new.path(), "--append-file PATH", 0);
+        append_to_obsidian_daily_with(&program, report)
+            .await
+            .unwrap();
+        let (calls, stdin) = mock_calls(new.path());
+        assert_eq!(calls, ["[daily] [--append-file] [-]"]);
+        assert_eq!(stdin, report);
+
+        // 0.7 only has --append: the legacy argument form, in one call.
+        let old = tempfile::tempdir().unwrap();
+        let program = mock_obsidian(old.path(), "--append APPEND", 0);
+        append_to_obsidian_daily_with(&program, "- shipped the weekly report")
+            .await
+            .unwrap();
+        let (calls, stdin) = mock_calls(old.path());
+        assert_eq!(calls, ["[daily] [--append=- shipped the weekly report] []"]);
+        assert_eq!(stdin, "");
+
+        // A failed append is reported, not sent again.
+        let failing = tempfile::tempdir().unwrap();
+        let program = mock_obsidian(failing.path(), "--append-file PATH", 3);
+        let err = append_to_obsidian_daily_with(&program, report)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("exited with"), "{err:#}");
+        assert_eq!(mock_calls(failing.path()).0.len(), 1);
     }
 
     #[test]

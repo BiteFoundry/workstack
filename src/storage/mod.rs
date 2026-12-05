@@ -20,7 +20,7 @@ use bitefoundry_sqlite::{
     build_contextual_snippet, build_fts5_query, ensure_fts5_table, escape_like, run_migrations,
     should_use_like_fallback, FtsTokenizer, MigrationFn, SqlitePool,
 };
-use chrono::{Datelike, Local, NaiveDate, SecondsFormat};
+use chrono::{DateTime, Datelike, Local, NaiveDate, SecondsFormat, SubsecRound, TimeDelta};
 use rusqlite::{
     params, params_from_iter, Connection, OptionalExtension, Params, Row, Transaction,
     TransactionBehavior,
@@ -274,15 +274,12 @@ impl WorkStore {
     }
 
     fn ensure_search_index(&self) -> Result<()> {
-        let indexed: i64 = self.read(|conn| {
-            Ok(conn.query_row("SELECT COUNT(*) FROM search_fts", [], |r| r.get(0))?)
-        })?;
-        if indexed > 0 {
+        const INDEXED: &str = "SELECT EXISTS(SELECT 1 FROM search_fts_rowid)";
+        if self.read(|conn| Ok(conn.query_row(INDEXED, [], |r| r.get::<_, bool>(0))?))? {
             return Ok(());
         }
         self.write(|tx| {
-            let indexed: i64 = tx.query_row("SELECT COUNT(*) FROM search_fts", [], |r| r.get(0))?;
-            if indexed > 0 {
+            if tx.query_row(INDEXED, [], |r| r.get::<_, bool>(0))? {
                 return Ok(());
             }
             let has_data: bool = tx.query_row(
@@ -333,6 +330,43 @@ impl WorkStore {
         })
     }
 
+    /// Open and started tasks (the Focus candidates), in [`Self::list_tasks`] order.
+    pub fn list_active_tasks(&self) -> Result<Vec<Task>> {
+        self.read(|conn| {
+            let sql = format!(
+                "SELECT {TASK_COLUMNS} FROM tasks WHERE status IN ('open', 'started') \
+                 ORDER BY priority ASC, due IS NULL, due ASC, LENGTH(id), id"
+            );
+            Ok(query_vec(conn, &sql, params![], row_to_task)?)
+        })
+    }
+
+    /// Done tasks whose local `completed_at` day is `day` (`YYYY-MM-DD`).
+    pub fn count_completed_on(&self, day: &str) -> Result<usize> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'done' AND substr(completed_at, 1, 10) = ?1",
+                params![day],
+                |r| r.get::<_, i64>(0),
+            )? as usize)
+        })
+    }
+
+    /// `(tasks, objectives, untriaged inbox items)` row counts for `doctor`.
+    pub fn doctor_counts(&self) -> Result<(usize, usize, usize)> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM objectives), \
+                 (SELECT COUNT(*) FROM inbox_items WHERE status = 'inbox')",
+                [],
+                |r| {
+                    let count = |i: usize| r.get::<_, i64>(i).map(|n| n as usize);
+                    Ok((count(0)?, count(1)?, count(2)?))
+                },
+            )?)
+        })
+    }
+
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
         let id = norm_id(id);
         self.read(|conn| fetch_task(conn, &id))
@@ -379,10 +413,28 @@ impl WorkStore {
     }
 
     pub fn update_task(&self, id: &str, patch: TaskPatch) -> Result<Task> {
+        self.update_task_checked(id, patch, None)
+    }
+
+    /// [`Self::update_task`] that fails with [`StaleTask`] when `expected_updated_at` is given and
+    /// the task's `updated_at` has changed since (checked inside the write transaction).
+    pub fn update_task_checked(
+        &self,
+        id: &str,
+        patch: TaskPatch,
+        expected_updated_at: Option<&str>,
+    ) -> Result<Task> {
         let id = norm_id(id);
         self.write(move |tx| {
             let mut task = require_task(tx, &id)?;
-            let now = now_timestamp();
+            if expected_updated_at.is_some_and(|expected| expected != task.updated_at) {
+                return Err(StaleTask {
+                    id: task.id,
+                    updated_at: task.updated_at,
+                }
+                .into());
+            }
+            let now = next_updated_at(&task.updated_at);
             if let Some(title) = patch.title {
                 let title = clean_line(&title);
                 if title.is_empty() {
@@ -426,7 +478,7 @@ impl WorkStore {
         let id = norm_id(id);
         self.write(|tx| {
             let mut task = require_task(tx, &id)?;
-            let now = now_timestamp();
+            let now = next_updated_at(&task.updated_at);
             apply_status(&mut task, status, &now);
             task.updated_at = now;
             save_task(tx, &task)?;
@@ -1274,6 +1326,39 @@ pub fn now_timestamp() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
+/// New `updated_at` for a task whose current value is `prev`: the local time in microseconds,
+/// or 1µs past `prev` when the clock has not moved beyond it. Every task write therefore gets a
+/// value no earlier read can hold (second-precision rows included), with the same local-day
+/// prefix as [`now_timestamp`].
+fn next_updated_at(prev: &str) -> String {
+    let now = Local::now().fixed_offset().trunc_subsecs(6);
+    let next = match DateTime::parse_from_rfc3339(prev) {
+        Ok(prev) if prev >= now => prev + TimeDelta::microseconds(1),
+        _ => now,
+    };
+    next.to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+
+/// A conditional task update found that the task changed after the caller read it.
+#[derive(Debug)]
+pub struct StaleTask {
+    pub id: String,
+    /// The task's current `updated_at`.
+    pub updated_at: String,
+}
+
+impl std::fmt::Display for StaleTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "task {} was changed since it was read (updated_at is now {})",
+            self.id, self.updated_at
+        )
+    }
+}
+
+impl std::error::Error for StaleTask {}
+
 fn current_quarter() -> String {
     let today = Local::now().date_naive();
     format!("{}-Q{}", today.year(), today.month0() / 3 + 1)
@@ -1542,9 +1627,14 @@ fn apply_status(task: &mut Task, status: TaskStatus, now: &str) {
 }
 
 fn touch_task(conn: &Connection, id: &str) -> Result<()> {
+    let prev: String = conn.query_row(
+        "SELECT updated_at FROM tasks WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
     conn.execute(
         "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
-        params![id, now_timestamp()],
+        params![id, next_updated_at(&prev)],
     )?;
     Ok(())
 }
@@ -2910,5 +3000,39 @@ mod tests {
         assert_eq!(s.search("persist", 5).unwrap().len(), 1);
         s.rebuild_search_index().unwrap();
         assert_eq!(s.search("persist", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn task_writes_get_an_updated_at_later_than_the_one_they_replace() {
+        // A legacy second-precision value the clock has not passed yet: the next is 1µs on.
+        let ahead =
+            (Local::now() + TimeDelta::seconds(30)).to_rfc3339_opts(SecondsFormat::Secs, false);
+        let next = next_updated_at(&ahead);
+        assert!(next > ahead && next.starts_with(&ahead[..10]), "{next}");
+        assert!(next_updated_at(&next) > next);
+
+        // Edits within one second still differ, so a stale expected_updated_at is caught.
+        let s = WorkStore::open_in_memory().unwrap();
+        let task = s
+            .create_task(NewTask {
+                title: "Draft".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let rename = |title: &str| TaskPatch {
+            title: Some(title.into()),
+            ..Default::default()
+        };
+        let mine = s
+            .update_task_checked(&task.id, rename("Mine"), Some(&task.updated_at))
+            .unwrap();
+        assert!(mine.updated_at > task.updated_at);
+        let stale = s
+            .update_task_checked(&task.id, rename("Theirs"), Some(&task.updated_at))
+            .unwrap_err();
+        assert!(stale.is::<StaleTask>(), "{stale:#}");
+        let started = s.set_task_status(&task.id, TaskStatus::Started).unwrap();
+        assert!(started.updated_at > mine.updated_at);
+        assert_eq!(s.get_task(&task.id).unwrap().unwrap().title, "Mine");
     }
 }
