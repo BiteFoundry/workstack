@@ -1291,6 +1291,13 @@ mod tests {
             let call = json!({ "name": "task_create", "arguments": { "title": "From MCP" } });
             let (_, created) = send(&router, mcp_req(token, 3, "tools/call", call)).await;
             assert_eq!(created["result"]["isError"], !allow_write, "{created}");
+            if !allow_write {
+                let reason = created["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    reason.contains("read-only") && reason.contains("--mcp-allow-write"),
+                    "{reason}"
+                );
+            }
             assert_eq!(
                 store.list_tasks(None).unwrap().len(),
                 usize::from(allow_write)

@@ -5,8 +5,8 @@
 //! days of check-ins and worklogs with a structured checkpoint, and 6 plugin inbox items so every
 //! view has something meaningful to show on first launch.
 
-use anyhow::Result;
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use anyhow::{Context, Result};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveTime, SecondsFormat, TimeZone};
 
 use super::WorkStore;
 use crate::models::{CheckpointMeta, NewTask, Priority, PulledInboxItem, TaskStatus};
@@ -363,10 +363,12 @@ pub fn seed_demo_workspace(store: &WorkStore, today: NaiveDate) -> Result<()> {
         (&legacy_export.id, -6, None),
         (&one_on_one.id, 0, None),
     ];
-    let seeded_updated_at = stamp(today, "12:00");
+    let seeded_updated_at = stamp(today, "12:00")?;
     for (id, created_offset, completed) in backdate {
-        let created_at = stamp(today + Duration::days(created_offset), "09:30");
-        let completed_at = completed.map(|(offset, hm)| stamp(today + Duration::days(offset), hm));
+        let created_at = stamp(today + Duration::days(created_offset), "09:30")?;
+        let completed_at = completed
+            .map(|(offset, hm)| stamp(today + Duration::days(offset), hm))
+            .transpose()?;
         store.set_task_timestamps(id, &created_at, &seeded_updated_at, completed_at.as_deref())?;
     }
 
@@ -380,7 +382,7 @@ pub fn seed_demo_workspace(store: &WorkStore, today: NaiveDate) -> Result<()> {
     ];
     for (offset, time) in checkins {
         let entry = store.add_checkin(&day(offset), time)?;
-        store.set_worklog_created_at(entry.id, &stamp(today + Duration::days(offset), time))?;
+        store.set_worklog_created_at(entry.id, &stamp(today + Duration::days(offset), time)?)?;
     }
 
     let worklogs: [(i64, &str, Option<&str>, i64, &str); 8] = [
@@ -437,7 +439,7 @@ pub fn seed_demo_workspace(store: &WorkStore, today: NaiveDate) -> Result<()> {
     ];
     for (offset, time, task_id, minutes, text) in worklogs {
         let entry = store.add_worklog(&day(offset), task_id, Some(minutes), text)?;
-        store.set_worklog_created_at(entry.id, &stamp(today + Duration::days(offset), time))?;
+        store.set_worklog_created_at(entry.id, &stamp(today + Duration::days(offset), time)?)?;
     }
 
     let checkpoint = store.add_checkpoint(
@@ -456,7 +458,7 @@ pub fn seed_demo_workspace(store: &WorkStore, today: NaiveDate) -> Result<()> {
             blockers: vec!["Teams CLI 토큰 만료 시 오류 포맷 확인 필요".into()],
         },
     )?;
-    store.set_worklog_created_at(checkpoint.id, &stamp(today, "10:45"))?;
+    store.set_worklog_created_at(checkpoint.id, &stamp(today, "10:45")?)?;
 
     // --- Unified plugin inbox ---------------------------------------------------------------
     let note = format!("Daily/{}.md", day(-2));
@@ -553,13 +555,15 @@ fn inbox(
     }
 }
 
-/// Local RFC 3339 timestamp for `day` at `hm` (`HH:MM`), matching `now_timestamp()`'s format.
-fn stamp(day: NaiveDate, hm: &str) -> String {
-    format!(
-        "{}T{hm}:00{}",
-        day.format("%Y-%m-%d"),
-        Local::now().format("%:z")
-    )
+/// Local RFC 3339 timestamp for `day` at `hm` (`HH:MM`) with `day`'s own UTC offset, matching
+/// `now_timestamp()`'s format. A wall time repeated by a DST fallback takes its earlier instant.
+fn stamp(day: NaiveDate, hm: &str) -> Result<String> {
+    let local = day.and_time(NaiveTime::parse_from_str(hm, "%H:%M")?);
+    let at = Local
+        .from_local_datetime(&local)
+        .earliest()
+        .with_context(|| format!("{local} does not exist in the local time zone"))?;
+    Ok(at.to_rfc3339_opts(SecondsFormat::Secs, false))
 }
 
 #[cfg(test)]
@@ -577,6 +581,23 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
         seed_demo_workspace(&store, today).unwrap();
         (store, today)
+    }
+
+    #[test]
+    fn stamp_uses_the_offset_of_its_own_day() {
+        for (month, hm) in [(1, "09:30"), (7, "17:40")] {
+            let day = NaiveDate::from_ymd_opt(2026, month, 15).unwrap();
+            let stamped = stamp(day, hm).unwrap();
+            assert!(stamped.starts_with(&format!("{day}T{hm}:00")), "{stamped}");
+            // Read back in the local zone, the instant prints with the same wall time and offset.
+            let instant = chrono::DateTime::parse_from_rfc3339(&stamped).unwrap();
+            assert_eq!(
+                instant
+                    .with_timezone(&Local)
+                    .to_rfc3339_opts(SecondsFormat::Secs, false),
+                stamped
+            );
+        }
     }
 
     #[test]

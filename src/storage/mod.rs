@@ -491,10 +491,20 @@ impl WorkStore {
         self.write(|tx| {
             let deleted = tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])? > 0;
             if deleted {
-                tx.execute(
-                    "UPDATE tasks SET parent_id = NULL WHERE parent_id = ?1",
+                // Detached children change, so each gets a newer `updated_at` and a stale
+                // `expected_updated_at` against one is caught.
+                let children: Vec<(String, String)> = query_vec(
+                    tx,
+                    "SELECT id, updated_at FROM tasks WHERE parent_id = ?1",
                     params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
+                for (child_id, prev) in children {
+                    tx.execute(
+                        "UPDATE tasks SET parent_id = NULL, updated_at = ?2 WHERE id = ?1",
+                        params![child_id, next_updated_at(&prev)],
+                    )?;
+                }
                 // Converted/linked items return to the inbox instead of vanishing with the task.
                 tx.execute(
                     "UPDATE inbox_items SET linked_task_id = NULL, status = 'inbox', \
@@ -2706,6 +2716,55 @@ mod tests {
         let kr = s.add_key_result(&o1.id, "Ship", "1").unwrap();
         assert!(s.delete_key_result(&kr.id).unwrap());
         assert_eq!(s.add_key_result(&o1.id, "Ship", "1").unwrap().id, "KR-02");
+    }
+
+    #[test]
+    fn delete_task_advances_detached_children_and_leaves_others_alone() {
+        let s = store();
+        let parent = quick_task(&s, "Parent");
+        let child = |title: &str| {
+            s.create_task(NewTask {
+                title: title.into(),
+                parent_id: Some(parent.id.clone()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let (old, ahead) = (child("Old child"), child("Future child"));
+        let sibling = quick_task(&s, "Unrelated");
+        let old_at = "2026-01-01T09:00:00+09:00".to_string();
+        let ahead_at =
+            (Local::now() + TimeDelta::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, false);
+        s.set_task_timestamps(&old.id, &old.created_at, &old_at, None)
+            .unwrap();
+        s.set_task_timestamps(&ahead.id, &ahead.created_at, &ahead_at, None)
+            .unwrap();
+
+        assert!(s.delete_task(&parent.id).unwrap());
+
+        let parse = |at: &str| DateTime::parse_from_rfc3339(at).unwrap();
+        for (id, before) in [(&old.id, &old_at), (&ahead.id, &ahead_at)] {
+            let task = s.get_task(id).unwrap().unwrap();
+            assert!(task.parent_id.is_none());
+            assert!(
+                parse(&task.updated_at) > parse(before),
+                "{} -> {}",
+                before,
+                task.updated_at
+            );
+        }
+        assert_eq!(
+            s.get_task(&sibling.id).unwrap().unwrap().updated_at,
+            sibling.updated_at
+        );
+        let rename = TaskPatch {
+            title: Some("Edited".into()),
+            ..Default::default()
+        };
+        let stale = s
+            .update_task_checked(&old.id, rename, Some(&old_at))
+            .unwrap_err();
+        assert!(stale.is::<StaleTask>(), "{stale:#}");
     }
 
     #[test]
