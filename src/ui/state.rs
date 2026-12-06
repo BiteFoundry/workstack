@@ -52,6 +52,7 @@ pub const SCROLL_BOARD: u8 = 10;
 /// Collapse key for the synthetic `Unaligned` group in the Objectives tree.
 pub const UNALIGNED_KEY: &str = "__unaligned__";
 const SEARCH_LIMIT: usize = 30;
+const DEMO_NO_EXTERNAL: &str = "Opening external apps is disabled in --demo mode";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActiveView {
@@ -479,6 +480,13 @@ pub struct AppState {
     pub detail_editing: bool,
     pub detail_draft: String,
     pub detail_cursor: usize,
+    /// Task, detail text and `updated_at` the open edit started from: the save goes to that
+    /// task only if it is unchanged since.
+    pub detail_baseline_task_id: String,
+    pub detail_baseline_text: String,
+    pub detail_baseline_updated_at: String,
+    /// An explicit save failed: the next `Esc` / `Ctrl+C` discards the draft.
+    pub detail_save_failed: bool,
 
     pub plugins: PluginRegistry,
     pub plugin_rows: Vec<PluginRow>,
@@ -574,6 +582,10 @@ impl AppState {
             detail_editing: false,
             detail_draft: String::new(),
             detail_cursor: 0,
+            detail_baseline_task_id: String::new(),
+            detail_baseline_text: String::new(),
+            detail_baseline_updated_at: String::new(),
+            detail_save_failed: false,
             plugins,
             plugin_rows: Vec::new(),
             plugin_pull_in_flight: false,
@@ -2009,47 +2021,51 @@ impl AppState {
             self.toasts.info("Select a task to edit its details");
             return;
         };
+        self.detail_baseline_task_id = detail.task.id.clone();
+        self.detail_baseline_text = detail.task.detail.clone();
+        self.detail_baseline_updated_at = detail.task.updated_at.clone();
         self.detail_draft = detail.task.detail.clone();
         self.detail_cursor = self.detail_draft.len();
         self.detail_editing = true;
+        self.detail_save_failed = false;
         self.inspector_open = Some(true);
         self.pane_focus = PaneFocus::Inspector;
         self.inspector_tab = InspectorTab::Details;
     }
 
-    /// Saves the inline draft (Esc / Ctrl+S / click-away all save — nothing is lost). When the
-    /// save fails the editor stays open with the draft intact.
+    /// Saves the inline draft (Esc / Ctrl+S / click-away all save). An unchanged draft writes
+    /// nothing, so it never reverts an edit made elsewhere meanwhile. The save is refused when
+    /// the task changed or vanished since editing began; the editor then stays open with the
+    /// draft intact.
     pub fn commit_detail_edit(&mut self) {
         if !self.detail_editing {
             return;
         }
-        let Some(detail) = &self.selected_task_detail else {
-            self.end_detail_edit();
-            return;
-        };
-        if detail.task.detail == self.detail_draft {
+        if self.detail_draft == self.detail_baseline_text {
             self.end_detail_edit();
             return;
         }
-        let id = detail.task.id.clone();
+        let id = self.detail_baseline_task_id.clone();
         let patch = TaskPatch {
             detail: Some(self.detail_draft.clone()),
             ..TaskPatch::default()
         };
-        match self.store.update_task(&id, patch) {
+        let expected = Some(self.detail_baseline_updated_at.as_str());
+        match self.store.update_task_checked(&id, patch, expected) {
             Ok(_) => {
                 self.end_detail_edit();
                 self.toasts.success(format!("Saved details for {id}"));
                 self.reload_all();
             }
             Err(err) => self.toasts.error(format!(
-                "Couldn't save details for {id}: {err:#} (draft kept)"
+                "Couldn't save details for {id}: {err:#} (draft kept · Esc to discard · Ctrl+S to retry)"
             )),
         }
     }
 
-    fn end_detail_edit(&mut self) {
+    pub fn end_detail_edit(&mut self) {
         self.detail_editing = false;
+        self.detail_save_failed = false;
         self.detail_cursor = 0;
         self.detail_draft.clear();
     }
@@ -2098,6 +2114,10 @@ impl AppState {
     // ───────────────────────────── Apps & links ─────────────────────────────
 
     pub fn request_pull(&mut self, only: Option<String>) {
+        if self.demo {
+            self.toasts.info("Pull is disabled in --demo mode");
+            return;
+        }
         if self.plugin_pull_in_flight {
             self.toasts.info("Already pulling app inboxes…");
             return;
@@ -2167,6 +2187,7 @@ impl AppState {
             .get(&row.id)
             .and_then(|status| PluginRegistry::tui_command(&status.manifest));
         match command {
+            Some(_) if self.demo => self.toasts.info(DEMO_NO_EXTERNAL),
             Some((program, args)) => {
                 self.pending_handoff = Some(PendingHandoff {
                     plugin_id: row.id,
@@ -2359,7 +2380,8 @@ impl AppState {
             let note = format!("{} {why}; showing saved preview", status.manifest.name);
             return (fallback_body, false, Some(note), 0);
         }
-        if PluginRegistry::read_item_command(&status.manifest, sref).is_none() {
+        // `--demo` reads the saved preview: no plugin CLI runs.
+        if self.demo || PluginRegistry::read_item_command(&status.manifest, sref).is_none() {
             return (fallback_body, false, None, 0);
         }
         self.reader_request_seq = self.reader_request_seq.wrapping_add(1).max(1);
@@ -2449,6 +2471,10 @@ impl AppState {
         url: Option<&str>,
         label: &str,
     ) -> bool {
+        if self.demo {
+            self.toasts.info(DEMO_NO_EXTERNAL);
+            return false;
+        }
         // Built-in BiteFoundry apps launch their interactive TUI (`tui_command`); custom
         // plugins honor `open_item` first, then fall back to `tui_command`.
         let native = plugin

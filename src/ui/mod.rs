@@ -32,24 +32,29 @@ mod tests {
 
     use super::*;
     use crate::config::AppConfig;
-    use crate::models::{InboxItem, InboxStatus, Priority, TaskStatus};
+    use crate::models::{InboxItem, InboxStatus, Priority, TaskPatch, TaskStatus};
     use crate::plugins::{builtin_manifests, PluginRegistry, PullReport};
     use crate::storage::{seed_demo_workspace, WorkStore, MANUAL_PLUGIN_ID};
     use crate::ui::state::{fmt_day, today, ModalState};
 
     const SIZES: [(u16, u16); 2] = [(120, 36), (72, 24)];
 
-    fn demo_state() -> AppState {
+    /// The seeded demo workspace in memory, run as `--demo` or (`demo: false`) as a normal one.
+    fn seeded_state(demo: bool) -> AppState {
         let store = WorkStore::open_in_memory().expect("in-memory store");
         seed_demo_workspace(&store, today()).expect("seed demo");
         AppState::new(
             store,
             AppConfig::default(),
             "demo",
-            true,
+            demo,
             Theme::default(),
             IconSet::unicode(),
         )
+    }
+
+    fn demo_state() -> AppState {
+        seeded_state(true)
     }
 
     fn terminal(width: u16, height: u16) -> Terminal<TestBackend> {
@@ -109,9 +114,10 @@ mod tests {
             .any(|toast| toast.message.contains(needle))
     }
 
-    /// Demo state over the built-in manifests only, with `obsidian` (no `open_item`) installed or not.
+    /// Normal-mode state over the built-in manifests only, with `obsidian` (no `open_item`)
+    /// installed or not.
     fn state_with_obsidian(installed: bool) -> AppState {
-        let mut state = demo_state();
+        let mut state = seeded_state(false);
         state.plugins = PluginRegistry::from_manifests(builtin_manifests(), &AppConfig::default());
         state
             .plugins
@@ -172,7 +178,7 @@ mod tests {
 
     #[test]
     fn enter_on_inbox_opens_in_app_reader_without_leaving_ws() {
-        let mut state = demo_state();
+        let mut state = seeded_state(false);
         press(&mut state, '3');
         assert_eq!(state.active_view, ActiveView::Inbox);
 
@@ -570,6 +576,132 @@ mod tests {
         assert!(state.detail_editing, "a failed save keeps the editor open");
         assert_eq!(state.detail_draft, "unsaved notes");
         assert!(has_toast(&state, "draft kept"));
+    }
+
+    #[test]
+    fn detail_esc_never_reverts_an_external_edit() {
+        let mut state = demo_state();
+        let id = state.selected_task_id().expect("selected task");
+        let agent_edit = |state: &AppState, text: &str| {
+            let patch = TaskPatch {
+                detail: Some(text.into()),
+                ..TaskPatch::default()
+            };
+            state
+                .store
+                .update_task(&id, patch)
+                .expect("edit via MCP/CLI");
+        };
+        let stored = |state: &AppState| state.store.get_task(&id).unwrap().unwrap().detail;
+
+        press(&mut state, 'e');
+        assert!(state.detail_editing);
+        agent_edit(&state, "AGENT EDIT");
+        state.reload_all();
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(!state.detail_editing);
+        assert_eq!(
+            stored(&state),
+            "AGENT EDIT",
+            "an unchanged draft writes nothing"
+        );
+
+        // A real edit started before another external edit is refused and keeps the draft.
+        press(&mut state, 'e');
+        agent_edit(&state, "AGENT EDIT 2");
+        state.reload_all();
+        type_text(&mut state, " + mine");
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(state.detail_editing && state.detail_save_failed);
+        assert_eq!(state.detail_draft, "AGENT EDIT + mine");
+        assert_eq!(stored(&state), "AGENT EDIT 2");
+        assert!(has_toast(&state, "was changed since it was read"));
+    }
+
+    #[test]
+    fn second_esc_discards_a_draft_whose_task_was_deleted() {
+        let mut state = demo_state();
+        let id = state.selected_task_id().expect("selected task");
+        press(&mut state, 'e');
+        type_text(&mut state, "note");
+        state
+            .store
+            .delete_task(&id)
+            .expect("delete behind the UI's back");
+        // The reload's background save fails too, but only a failed Esc arms the discard.
+        state.reload_all();
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(state.detail_editing && state.detail_save_failed);
+        assert!(state.detail_draft.ends_with("note"));
+
+        // Editing the draft again makes the next Esc a save attempt, not a discard.
+        press(&mut state, '!');
+        assert!(!state.detail_save_failed);
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(state.detail_editing && state.detail_draft.ends_with("note!"));
+
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(!state.detail_editing, "the second failed Esc discards");
+        assert!(has_toast(&state, "Discarded unsaved detail draft"));
+        let shown = state.selected_task_detail.as_ref().map(|d| &d.task.id);
+        assert_ne!(shown, Some(&id), "the Inspector moves off the deleted task");
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(state.should_quit);
+    }
+
+    /// `--demo` never hands off to an app, opens a source link, runs a plugin Reader fetch or
+    /// pulls; the same seeded workspace in normal mode queues each of them.
+    #[test]
+    fn demo_mode_keeps_handoffs_reads_and_pulls_inside_ws() {
+        for demo in [false, true] {
+            let mut state = state_with_obsidian(true);
+            state.demo = demo;
+            state.plugins.get_mut("outlook").expect("builtin").installed = true;
+            state.reload_all();
+            let mut term = terminal(120, 36);
+            render(&mut term, &mut state);
+            let rail = state.pane_rects.sidebar;
+            let (row, column) = (0..36u16)
+                .find_map(|r| {
+                    let col = find_cell(&term, r, "Outlook").filter(|&c| c < rail.right());
+                    col.map(|c| (r, c))
+                })
+                .expect("Outlook badge in the rail");
+            let click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            let check_handoff = |state: &mut AppState, what: &str| {
+                let queued = state.pending_handoff.take().is_some();
+                assert_eq!(queued, !demo, "{what} hand-off (demo: {demo})");
+                let toast = has_toast(state, "Opening external apps is disabled in --demo mode");
+                assert_eq!(toast, demo, "{what} toast (demo: {demo})");
+            };
+
+            handle_mouse(&mut state, click);
+            handle_mouse(&mut state, click);
+            check_handoff(&mut state, "badge double-click");
+            press(&mut state, '6');
+            check_handoff(&mut state, "6");
+            press(&mut state, 'o');
+            check_handoff(&mut state, "o");
+
+            handle_key(&mut state, key(KeyCode::Enter));
+            assert!(matches!(state.modal, Some(ModalState::Reader(_))));
+            let fetch = state.pending_read.take().is_some();
+            assert_eq!(fetch, !demo, "Reader plugin fetch (demo: {demo})");
+            handle_key(&mut state, key(KeyCode::Esc));
+
+            press(&mut state, 'R');
+            assert_eq!(state.pending_pull.is_some(), !demo, "R pull (demo: {demo})");
+            assert_eq!(state.plugin_pull_in_flight, !demo);
+            assert_eq!(has_toast(&state, "Pull is disabled in --demo mode"), demo);
+        }
     }
 
     #[test]

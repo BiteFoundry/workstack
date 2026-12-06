@@ -511,23 +511,28 @@ fn edit_line(input: &mut String, cursor: &mut usize, key: KeyEvent) -> LineEdit 
     outcome
 }
 
-/// Inline Markdown editor for task details. `Esc` / `Ctrl+S` save (nothing is ever lost).
+/// Inline Markdown editor for task details. `Esc` / `Ctrl+S` / `Ctrl+C` save. After one of
+/// them failed to save, `Ctrl+S` retries and the next `Esc` / `Ctrl+C` discards the draft.
 fn handle_editor_key(state: &mut AppState, key: KeyEvent) {
     // Save chords also work with a Korean layout active (Ctrl+ㄴ → Ctrl+S); text stays raw.
     let chord = normalize_ime_key(key);
     let ctrl = chord.modifiers.contains(KeyModifiers::CONTROL);
-    match chord.code {
-        KeyCode::Esc => {
-            state.commit_detail_edit();
-            return;
-        }
-        KeyCode::Char('s' | 'S' | 'c' | 'C') if ctrl => {
-            state.commit_detail_edit();
-            return;
-        }
-        _ => {}
+    let leave =
+        chord.code == KeyCode::Esc || (ctrl && matches!(chord.code, KeyCode::Char('c' | 'C')));
+    if leave && state.detail_save_failed {
+        state.end_detail_edit();
+        state.toasts.info("Discarded unsaved detail draft");
+        state.sync_inspector();
+        return;
+    }
+    if leave || (ctrl && matches!(chord.code, KeyCode::Char('s' | 'S'))) {
+        state.commit_detail_edit();
+        // Only a failed save the user asked for arms the discard; background saves never do.
+        state.detail_save_failed = state.detail_editing;
+        return;
     }
     let draft = &mut state.detail_draft;
+    let before = draft.len();
     let mut at = clamp_cursor(draft, state.detail_cursor);
     let line_start = draft
         .get(..at)
@@ -585,6 +590,9 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) {
                 at += ch.len_utf8();
             }
         }
+    }
+    if draft.len() != before {
+        state.detail_save_failed = false;
     }
     state.detail_cursor = at;
 }
@@ -919,6 +927,7 @@ pub fn handle_paste(state: &mut AppState, text: &str) {
     let one_line = single_line(text);
     let Some(mut modal) = state.modal.take() else {
         if state.detail_editing {
+            state.detail_save_failed = false;
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             insert_text(
                 &mut state.detail_draft,
