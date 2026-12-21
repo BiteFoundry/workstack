@@ -2,6 +2,12 @@
 
 > **The Work App Multiplexer** — a fast, zero-friction terminal execution hub uniting **Focus**, **Board**, **Unified Plugin Inbox**, **Review**, and **OKRs** with every BiteFoundry terminal app (`outlook`, `teams`, `linear`, `atlassian`, `obsidian`, `notion`, `gdocs`, `onenote`, `sharepoint`, plus custom TOML plugins).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://bitefoundry.dev/assets/demos/workstack-dark.avif?v=20261221-4" type="image/avif">
+  <source media="(prefers-color-scheme: light)" srcset="https://bitefoundry.dev/assets/demos/workstack-light.avif?v=20261221-4" type="image/avif">
+  <img alt="WorkStack TUI Demo" src="https://bitefoundry.dev/assets/demos/workstack.gif?v=20261221-4">
+</picture>
+
 ## Install
 
 ```sh
