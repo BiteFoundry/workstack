@@ -212,8 +212,8 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bitefoundry-html"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
  "anyhow",
  "bitefoundry-runtime",
@@ -225,8 +225,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-mcp"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
  "serde",
  "serde_json",
@@ -235,9 +235,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitefoundry-media"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "crossterm",
+ "image",
+ "ratatui-core",
+]
+
+[[package]]
 name = "bitefoundry-runtime"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -252,8 +264,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-serve"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
  "axum",
  "bitefoundry-mcp",
@@ -268,8 +280,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-sqlite"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -277,8 +289,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
  "crossterm",
  "dirs",
@@ -292,9 +304,10 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
+ "bitefoundry-media",
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
  "crossterm",
@@ -307,8 +320,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.15.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.0#476387c7e8a97866bed26ecdd13cd26621e730f4"
+version = "0.15.5"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.5#23522280bd2d1cc15259a7be76b5fc86ca1c0b37"
 dependencies = [
  "ratatui-core",
  "unicode-width",
@@ -467,6 +480,12 @@ checksum = "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a"
 dependencies = [
  "error-code",
 ]
+
+[[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "colorchoice"
@@ -1011,6 +1030,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1308,10 +1337,25 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
