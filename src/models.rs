@@ -439,6 +439,12 @@ pub struct TaskContext {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoAction {
+    DeleteCreatedTask {
+        task_id: String,
+        inbox_id: String,
+        created_updated_at: String,
+        label: String,
+    },
     RestoreTaskStatus {
         task_id: String,
         previous: TaskStatus,

@@ -28,7 +28,7 @@ use tokio::time::{sleep_until, Instant as TokioInstant};
 
 use crate::config::{config_dir, user_plugins_dir, workspace_db_path, AppConfig};
 use crate::plugins::{
-    pull_all_into_store, read_plugin_item, PluginRegistry, PullReport, DEFAULT_READ_TIMEOUT_SECS,
+    pull_all_into_store, read_plugin_item, PluginRegistry, PullOutcome, DEFAULT_READ_TIMEOUT_SECS,
 };
 use crate::storage::WorkStore;
 use crate::ui::state::{PendingHandoff, PendingRead};
@@ -145,7 +145,7 @@ struct PullDone {
     /// Workspace the pull wrote into; completions for another workspace are ignored.
     workspace: String,
     registry: PluginRegistry,
-    reports: Vec<PullReport>,
+    outcome: PullOutcome,
     only: Option<String>,
 }
 
@@ -421,11 +421,10 @@ fn run_pull(
 ) -> PullDone {
     let mut registry = PluginRegistry::load(config, &user_plugins_dir());
     let pull = pull_all_into_store(&mut registry, store, only.as_deref());
-    let reports = runtime.block_on(pull);
     PullDone {
         workspace,
+        outcome: runtime.block_on(pull),
         registry,
-        reports,
         only,
     }
 }
@@ -435,7 +434,48 @@ fn apply_pull(state: &mut AppState, done: PullDone) {
         // Finished after a workspace switch: its registry and counts belong elsewhere.
         return;
     }
-    state.finish_pull(done.registry, &done.reports, done.only);
+    state.finish_pull(
+        done.registry,
+        &done.outcome.reports,
+        done.only,
+        done.outcome.counts_warning,
+    );
+}
+
+#[tokio::test]
+async fn pull_done_warns_when_counts_are_unavailable() {
+    let root = tempfile::tempdir().unwrap();
+    let store = WorkStore::open(root.path().join("test.db")).unwrap();
+    let cfg = AppConfig::default();
+    let mut state = AppState::new(
+        store.clone(),
+        cfg.clone(),
+        "test",
+        false,
+        Theme::default(),
+        IconSet::unicode(),
+    );
+    let mut registry = PluginRegistry::from_manifests(crate::plugins::builtin_manifests(), &cfg);
+    registry.set_enabled("outlook", false);
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute_batch("DROP TABLE inbox_items")
+        .unwrap();
+    let only = Some("outlook".to_string());
+    let outcome = pull_all_into_store(&mut registry, &store, only.as_deref()).await;
+    apply_pull(
+        &mut state,
+        PullDone {
+            workspace: "test".into(),
+            registry,
+            outcome,
+            only,
+        },
+    );
+    let toast = state.toasts.visible().last().unwrap();
+    assert_eq!(toast.level, bitefoundry_tui_chrome::ToastLevel::Warning);
+    assert!(toast.message.contains("counts unavailable"));
+    assert!(!toast.message.contains("0 new"));
 }
 
 /// Opens (or creates) another workspace database and swaps it in, keeping the layout.

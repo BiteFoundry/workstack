@@ -101,7 +101,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_nerd_fonts: bool,
 
-    /// Print machine-readable JSON (errors become JSON envelopes too)
+    /// Print machine-readable JSON (runtime errors become JSON envelopes; argument parse errors exit 2 on stderr)
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -260,7 +260,11 @@ pub enum Command {
         max_output_chars: usize,
     },
     /// Show config/data paths, workspace database status, and plugin health
-    Doctor,
+    Doctor {
+        /// Back up a corrupt database and create an empty workspace
+        #[arg(long)]
+        repair: bool,
+    },
     /// Check for or install the latest release
     Update {
         /// Only check; do not install
@@ -677,7 +681,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             let session = Session::open(globals)?;
             run_mcp(session.store, session.config, read_only, max_output_chars).await
         }
-        Command::Doctor => cmd_doctor(&globals),
+        Command::Doctor { repair } => cmd_doctor(&globals, repair),
         Command::Update { check, force, repo } => {
             cmd_update(globals.json, check, force, &repo).await
         }
@@ -708,7 +712,13 @@ fn open_store(workspace: &str, demo: bool, today: NaiveDate) -> Result<WorkStore
             .with_context(|| format!("failed to create data directory: {}", parent.display()))?;
     }
     let created = !path.exists();
-    let store = WorkStore::open(&path)?;
+    let store = WorkStore::open(&path).map_err(|err| {
+        if bitefoundry_sqlite::is_corruption_error(&err) {
+            err.context(repair_hint(workspace))
+        } else {
+            err
+        }
+    })?;
     if created {
         // Make a mistyped `-w` visible; the first workspace ever created needs no notice.
         let existing: Vec<String> = config::list_workspaces()
@@ -1098,47 +1108,45 @@ async fn cmd_inbox_pull(s: &Session, plugin: Option<&str>) -> Result<()> {
         }
     }
 
-    let before = s.store.inbox_counts_by_plugin()?;
-    let reports = pull_all_into_store(&mut registry, &s.store, only.as_deref()).await;
-    let after = s.store.inbox_counts_by_plugin()?;
-    let new_for = |id: &str| {
-        let now = after.get(id).copied().unwrap_or(0);
-        now.saturating_sub(before.get(id).copied().unwrap_or(0))
-    };
-    let new_items: usize = after.keys().map(|id| new_for(id)).sum();
-    // Fail when nothing was pulled and at least one failure was real (not sign-in/timeout/
-    // disabled). For `inbox pull <plugin>` that is simply "the plugin failed".
+    let before = s.store.inbox_counts_by_plugin();
+    let outcome = pull_all_into_store(&mut registry, &s.store, only.as_deref()).await;
+    let reports = outcome.reports;
+    let warning = outcome.counts_warning.or_else(|| {
+        before
+            .as_ref()
+            .err()
+            .map(|e| format!("Initial inbox counts unavailable: {e}"))
+    });
+    let new_items = before.ok().zip(outcome.counts).map(|(before, after)| {
+        after
+            .iter()
+            .map(|(id, n)| n.saturating_sub(*before.get(id).unwrap_or(&0)))
+            .sum::<usize>()
+    });
     let failed = !reports.is_empty()
         && reports.iter().all(|report| !report.is_ok())
         && reports.iter().any(|report| !report.muted);
-    let reports = reports
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<serde_json::Result<Vec<Value>>>()?;
-
     if s.json {
-        print_json(&json!({ "new_items": new_items, "reports": reports }))?;
+        let warnings: Vec<_> = warning.into_iter().collect();
+        print_json(&json!({ "new_items": new_items, "reports": reports, "warnings": warnings }))?;
         return reported_outcome(failed);
+    }
+    if let Some(warning) = warning {
+        eprintln!("Warning: {}", clean(&warning));
     }
     if reports.is_empty() {
         println!("No enabled plugins are installed yet. See `{BIN_NAME} plugins list`.");
         return Ok(());
     }
     for report in &reports {
-        let view = JsonView(report);
-        let id = view
-            .text(&["plugin_id", "plugin", "id"])
-            .unwrap_or_else(|| "plugin".to_string());
-        let added = new_for(&id);
-        match view.text(&["error", "message", "note", "status"]) {
-            Some(note) => println!("  {:<12} {added} new · {}", clean(&id), clean(&note)),
-            None => println!("  {:<12} {added} new", clean(&id)),
-        }
+        println!("  {}", clean(&report.summary_line()));
     }
-    println!(
-        "Pulled {new_items} new inbox item(s) from {} app(s).",
-        reports.len()
-    );
+    if let Some(total) = new_items {
+        println!(
+            "Pulled {total} new inbox item(s) from {} app(s).",
+            reports.len()
+        );
+    }
     reported_outcome(failed)
 }
 
@@ -1664,6 +1672,86 @@ fn db_counts(store: &WorkStore) -> Result<DbCounts> {
     })
 }
 
+fn repair_hint(workspace: &str) -> String {
+    format!("Back up and reset with `{BIN_NAME} -w {workspace} doctor --repair`")
+}
+
+fn repair_database(workspace: &str, json: bool) -> Result<()> {
+    let path = config::workspace_db_path(workspace);
+    let check = WorkStore::probe_database::<String>(&path, "PRAGMA integrity_check");
+    match check {
+        Err(err) if bitefoundry_sqlite::is_corruption_error(&err) => (),
+        Err(err) => return Err(err),
+        Ok(result) => bail!("Database unchanged (integrity_check: {result})"),
+    }
+    let backup = path.with_added_extension(format!("corrupt-{}", Local::now().timestamp_millis()));
+    backup_database(&path, &backup)?;
+    WorkStore::open(&path).with_context(|| {
+        format!(
+            "Backup: {}. Empty database creation failed",
+            backup.display()
+        )
+    })?;
+    if json {
+        return print_json(
+            &json!({"workspace": workspace, "backup": backup, "created_empty": true}),
+        );
+    }
+    println!(
+        "Backup: {}\nCreated empty database: {}",
+        clean_path(&backup),
+        clean_path(&path)
+    );
+    Ok(())
+}
+
+fn backup_database(path: &Path, backup: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    let copy = |suffix: &str| -> Result<()> {
+        let original = path.with_extension(format!("db{suffix}"));
+        if !suffix.is_empty() && !original.try_exists()? {
+            return Ok(());
+        }
+        let mut target = backup.as_os_str().to_owned();
+        target.push(suffix);
+        let mut source = fs::File::open(&original)?;
+        source.try_lock().context("Database file in use")?;
+        let mut dest = fs::File::create_new(&target)?;
+        files.push((original, target));
+        std::io::copy(&mut source, &mut dest)?;
+        dest.sync_all()?;
+        anyhow::ensure!(
+            source.metadata()?.len() == dest.metadata()?.len(),
+            "Backup size mismatch"
+        );
+        Ok(())
+    };
+    if let Err(err) = ["", "-wal", "-shm", "-journal"]
+        .into_iter()
+        .try_for_each(copy)
+    {
+        for (_, target) in files {
+            let _ = fs::remove_file(target);
+        }
+        return Err(err.context("Database backup failed"));
+    }
+    // Remove the main file last so an interrupted switch cannot trigger first-use creation.
+    for (i, (original, _)) in files.iter().enumerate().rev() {
+        if let Err(err) = fs::remove_file(original) {
+            let mut rollback = Ok(());
+            for (source, target) in &files[i + 1..] {
+                if let Err(e) = fs::rename(target, source) {
+                    rollback =
+                        Err(e).with_context(|| format!("Restore failed: {}", source.display()));
+                }
+            }
+            rollback?;
+            return Err(err).with_context(|| format!("Cannot remove {}", original.display()));
+        }
+    }
+    Ok(())
+}
+
 fn database_report(workspace: &str, demo: bool) -> DbReport {
     let db_path = config::workspace_db_path(workspace);
     let path = if demo {
@@ -1688,9 +1776,11 @@ fn database_report(workspace: &str, demo: bool) -> DbReport {
             hint: None,
         },
         Err(err) => DbReport {
-            hint: Some(format!(
-                "move or back up {path}, or run with -w <name> to use another workspace"
-            )),
+            hint: Some(if bitefoundry_sqlite::is_corruption_error(&err) {
+                repair_hint(workspace)
+            } else {
+                "Check database access or select another workspace with -w".into()
+            }),
             path,
             status: format!("error: {err:#}"),
             counts: None,
@@ -1698,17 +1788,28 @@ fn database_report(workspace: &str, demo: bool) -> DbReport {
     }
 }
 
-fn cmd_doctor(globals: &Globals) -> Result<()> {
+fn cmd_doctor(globals: &Globals, repair: bool) -> Result<()> {
     let config_dir = config::config_dir();
     let config_path = config::config_file_path();
     let data_dir = config::data_dir();
     let plugins_dir = config::user_plugins_dir();
+    let explicit = globals
+        .workspace
+        .as_deref()
+        .is_some_and(|w| w.contains(|c: char| c.is_ascii_alphanumeric()));
     let (cfg, config_status) = match AppConfig::load() {
         Ok(cfg) if config_path.exists() => (cfg, "ok".to_string()),
         Ok(cfg) => (cfg, "not created yet (using defaults)".to_string()),
+        Err(err) if repair && !explicit => {
+            return Err(err.context("Specify a workspace with -w to repair"))
+        }
         Err(err) => (AppConfig::default(), format!("unreadable: {err:#}")),
     };
     let workspace = resolve_workspace(globals.workspace.as_deref(), &cfg);
+    if repair {
+        anyhow::ensure!(!globals.demo, "Cannot repair a demo workspace");
+        return repair_database(&workspace, globals.json);
+    }
     let workspaces = config::list_workspaces();
     let database = database_report(&workspace, globals.demo);
     let registry = PluginRegistry::load(&cfg, &plugins_dir);
@@ -2228,6 +2329,24 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    #[test]
+    fn sidecar_backup_collision_preserves_originals_and_cleans_partial_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("personal.db");
+        let backup = dir.path().join("personal.db.corrupt-1");
+        let wal = dir.path().join("personal.db-wal");
+        let collision = dir.path().join("personal.db.corrupt-1-wal");
+        fs::write(&db, "broken").unwrap();
+        fs::write(&wal, "wal").unwrap();
+        fs::write(&collision, "existing").unwrap();
+        assert!(backup_database(&db, &backup).is_err());
+        assert!(!backup.exists());
+        assert_eq!(fs::read_to_string(&collision).unwrap(), "existing");
+        assert_eq!(fs::read_to_string(&wal).unwrap(), "wal");
+        assert_eq!(fs::read_to_string(&db).unwrap(), "broken");
+        assert!(WorkStore::open(&db).is_err());
+    }
+
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once(BIN_NAME).chain(args.iter().copied()))
             .unwrap_or_else(|err| panic!("failed to parse {args:?}: {err}"))
@@ -2605,7 +2724,10 @@ mod tests {
             parse(&["update", "--check"]).command,
             Some(Command::Update { check: true, force: false, ref repo }) if repo == DEFAULT_UPDATE_REPO
         ));
-        assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
+        assert!(matches!(
+            parse(&["doctor"]).command,
+            Some(Command::Doctor { repair: false })
+        ));
         assert!(matches!(
             parse(&["context", "T-0001", "--md"]).command,
             Some(Command::Context { md: true, .. })

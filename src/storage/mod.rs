@@ -231,12 +231,39 @@ pub struct WorkStore {
 }
 
 impl WorkStore {
+    // SQLite can recover a journal or create WAL sidecars even during a read-only probe.
+    pub(crate) fn probe_database<T: rusqlite::types::FromSql>(
+        path: &Path,
+        pragma: &str,
+    ) -> Result<T> {
+        use rusqlite::OpenFlags as Flags;
+        use std::fmt::Write;
+        let mut uri = String::from("file:");
+        for byte in path.as_os_str().as_encoded_bytes() {
+            write!(uri, "%{byte:02X}")?;
+        }
+        uri.push_str("?immutable=1");
+        let conn = Connection::open_with_flags(
+            uri,
+            Flags::SQLITE_OPEN_URI | Flags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(conn.query_row(pragma, [], |row| row.get(0))?)
+    }
+
     /// Opens (or creates) a workspace database at `path`, running pending migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let pool = SqlitePool::open(path)
-            .with_context(|| format!("failed to open workspace database: {}", path.display()))?;
-        Self::init(pool)
+        if path.with_extension("db-journal").try_exists()? {
+            Self::probe_database::<i64>(path, "PRAGMA schema_version")?;
+        }
+        SqlitePool::open(path).and_then(Self::init).map_err(|err| {
+            let reason = if bitefoundry_sqlite::is_corruption_error(&err) {
+                "corrupt workspace database"
+            } else {
+                "failed to open workspace database"
+            };
+            err.context(format!("{reason}: {}", path.display()))
+        })
     }
 
     /// Opens an isolated in-memory workspace (tests, demos, previews).
@@ -487,8 +514,35 @@ impl WorkStore {
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool> {
+        self.delete_checked(id, None)
+    }
+
+    pub(crate) fn undo_created_inbox_task(
+        &self,
+        id: &str,
+        inbox_id: &str,
+        expected_updated_at: &str,
+    ) -> Result<()> {
+        if !self.delete_checked(id, Some((inbox_id, expected_updated_at)))? {
+            bail!("Cannot undo: converted task has been modified or linked");
+        }
+        Ok(())
+    }
+
+    fn delete_checked(&self, id: &str, conversion: Option<(&str, &str)>) -> Result<bool> {
         let id = norm_id(id);
         self.write(|tx| {
+            if let Some((inbox, timestamp)) = conversion {
+                let unchanged: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND updated_at = ?3)
+                     AND NOT EXISTS(SELECT 1 FROM tasks WHERE parent_id = ?1)
+                     AND NOT EXISTS(SELECT 1 FROM subtasks WHERE task_id = ?1)
+                     AND NOT EXISTS(SELECT 1 FROM worklogs WHERE task_id = ?1)
+                     AND NOT EXISTS(SELECT 1 FROM task_dependencies WHERE task_id = ?1 OR blocker_id = ?1)
+                     AND (SELECT COUNT(*) = 1 AND MIN(id) = ?2 FROM inbox_items WHERE linked_task_id = ?1)",
+                    params![id, inbox, timestamp], |row| row.get(0))?;
+                if !unchanged { return Ok(false); }
+            }
             let deleted = tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])? > 0;
             if deleted {
                 // Detached children change, so each gets a newer `updated_at` and a stale
@@ -1192,13 +1246,23 @@ impl WorkStore {
         inbox_id: &str,
         priority: Option<Priority>,
     ) -> Result<Task> {
+        Ok(self
+            .convert_inbox_to_task_with_created(inbox_id, priority)?
+            .0)
+    }
+
+    pub(crate) fn convert_inbox_to_task_with_created(
+        &self,
+        inbox_id: &str,
+        priority: Option<Priority>,
+    ) -> Result<(Task, bool)> {
         let inbox_id = norm_id(inbox_id);
         self.write(|tx| {
             let item = require_inbox(tx, &inbox_id)?;
             if item.status == InboxStatus::Converted {
                 if let Some(task_id) = item.linked_task_id.as_deref() {
                     if let Some(task) = fetch_task(tx, task_id)? {
-                        return Ok(task);
+                        return Ok((task, false));
                     }
                 }
             }
@@ -1224,7 +1288,7 @@ impl WorkStore {
                 ],
             )?;
             index_task(tx, &task_id)?;
-            require_task(tx, &task_id)
+            Ok((require_task(tx, &task_id)?, true))
         })
     }
 

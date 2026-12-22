@@ -40,7 +40,7 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)

@@ -27,7 +27,7 @@ pub mod pull;
 
 pub use pull::{
     is_auth_error, parse_plugin_json, pull_all_into_store, pull_plugin, read_plugin_item,
-    PullReport, DEFAULT_PULL_TIMEOUT_SECS, DEFAULT_READ_TIMEOUT_SECS,
+    PullOutcome, PullReport, DEFAULT_PULL_TIMEOUT_SECS, DEFAULT_READ_TIMEOUT_SECS,
 };
 
 use std::{
