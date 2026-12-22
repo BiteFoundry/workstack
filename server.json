@@ -3,7 +3,7 @@
   "name": "io.github.BiteFoundry/workstack",
   "title": "Workstack Task and OKR Manager",
   "description": "Manage tasks, worklogs, inbox items and quarterly OKRs in a local workspace.",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "repository": {
     "url": "https://github.com/BiteFoundry/workstack",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@bitefoundry/workstack",
-      "version": "0.4.4",
+      "version": "0.4.5",
       "transport": {
         "type": "stdio"
       },
