@@ -413,8 +413,14 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
             "description": format!("{desc} (YYYY-MM-DD or shorthand; null or \"\" clears it)")
         })
     };
-    let status = json!({ "type": "string", "enum": ["open", "started", "done", "dropped"] });
-    let priority = json!({ "type": "string", "enum": ["P0", "P1", "P2", "P3"] });
+    let status = json!({
+        "type": "string", "enum": ["open", "started", "done", "dropped"],
+        "description": "Task status to filter by or set"
+    });
+    let priority = json!({
+        "type": "string", "enum": ["P0", "P1", "P2", "P3"],
+        "description": "Task priority from P0 (highest) to P3 (lowest)"
+    });
     let string_array =
         |desc: &str| json!({ "type": "array", "items": { "type": "string" }, "description": desc });
     let text = |desc: &str| json!({ "type": "string", "description": desc });
@@ -423,7 +429,7 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         "description": "Must be literally true to permanently delete"
     });
 
-    vec![
+    let mut tools = vec![
         // ------------------------------------------------------------------ read-only
         McpToolDef::read_only(
             "focus",
@@ -505,7 +511,7 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
                     "priority": priority,
                     "due": date("Due date"),
                     "scheduled": date("Scheduled day"),
-                    "estimate_minutes": { "type": "integer", "minimum": 0 },
+                    "estimate_minutes": { "type": "integer", "minimum": 0, "description": "Estimated effort in minutes" },
                     "tags": string_array("Tags without '#'"),
                     "objective_ids": string_array("Aligned objective IDs, e.g. O-001"),
                     "parse_shorthand": { "type": "boolean", "description": "Parse quick-add shorthand in title (default false)" }
@@ -572,7 +578,7 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
                 json!({
                     "text": text("Worklog text"),
                     "task_id": text("Related task ID"),
-                    "minutes": { "type": "integer", "minimum": 0 },
+                    "minutes": { "type": "integer", "minimum": 0, "description": "Minutes spent on this worklog entry" },
                     "day": date("Day to log under, default today")
                 }),
                 &["text"],
@@ -613,7 +619,7 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
             object_schema(
                 json!({
                     "kr_id": text("Key result ID, e.g. KR-01"),
-                    "progress": { "type": "integer", "minimum": 0, "maximum": 100 }
+                    "progress": { "type": "integer", "minimum": 0, "maximum": 100, "description": "New completion percentage for the key result" }
                 }),
                 &["kr_id", "progress"],
             ),
@@ -636,7 +642,11 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
                 &["id", "confirm"],
             ),
         ),
-    ]
+    ];
+    for tool in &mut tools {
+        tool.annotations.open_world_hint.get_or_insert(false);
+    }
+    tools
 }
 
 fn object_schema(properties: Value, required: &[&str]) -> Value {
@@ -837,6 +847,29 @@ mod tests {
                 "duplicate tool {}",
                 tool.name
             );
+        }
+    }
+
+    #[test]
+    fn every_tool_documents_parameters_and_external_access() {
+        let tools = workstack_tools();
+        assert_eq!(tools.len(), 21);
+        for tool in tools {
+            assert_eq!(
+                tool.annotations.open_world_hint,
+                Some(tool.name == "inbox_pull"),
+                "{}",
+                tool.name
+            );
+            for (key, param) in tool.input_schema["properties"].as_object().unwrap() {
+                assert!(
+                    param["description"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "{}.{key}",
+                    tool.name
+                );
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Sync the version from Cargo.toml to package.json files and docs/openapi.yaml.
+// Sync the version from Cargo.toml to package.json files, server.json and docs/openapi.yaml.
 //
 // Usage:
 //   node scripts/sync-version.mjs           # update files in place
@@ -44,7 +44,7 @@ function main() {
     throw new Error(`Cargo.toml version "${version}" is not a valid semver version`);
   }
 
-  const files = [path.join(ROOT, 'package.json')];
+  const files = [path.join(ROOT, 'package.json'), path.join(ROOT, 'server.json')];
 
   const npmDir = path.join(ROOT, 'npm');
   if (fs.existsSync(npmDir)) {
@@ -63,6 +63,9 @@ function main() {
     const previous = data.version;
 
     data.version = version;
+    for (const pkg of data.packages ?? []) {
+      if (pkg.registryType === 'npm') pkg.version = version;
+    }
 
     if (data.optionalDependencies) {
       for (const name of Object.keys(data.optionalDependencies)) {
