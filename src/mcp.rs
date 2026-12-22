@@ -439,7 +439,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "tasks_list",
-            "List tasks, optionally filtered by status.",
+            "List local tasks across all statuses, sorted by priority then due date. Filter by \
+             one status (open, started, done, dropped). Returns JSON {count, tasks}. An unknown \
+             status yields invalid_params. Use task_context with a returned id for subtasks and \
+             worklogs, or focus for today's ranked queue.",
             object_schema(json!({ "status": status }), &[]),
         ),
         McpToolDef::read_only(
@@ -456,12 +459,17 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "okr_list",
-            "List quarterly objectives with their key results and average progress.",
+            "List objectives across all quarters with no arguments. Returns JSON with an \
+             objectives array of {objective, key_results, average_progress} records. Pass a \
+             key result's id to okr_progress to update its percentage.",
             object_schema(json!({}), &[]),
         ),
         McpToolDef::read_only(
             "inbox_list",
-            "List unified Inbox items pulled from connected work apps (open items by default).",
+            "Read the local SQLite Inbox, newest first. Defaults to untriaged items (status \
+             inbox) from all sources. Set include_triaged=true for all statuses or filter by \
+             plugin_id. Returns JSON {count, items}. Use inbox_pull to refresh external items \
+             or tasks_list to view tasks.",
             object_schema(
                 json!({
                     "plugin_id": text("Only items from this plugin, e.g. outlook, teams, linear"),
@@ -472,7 +480,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "review_day",
-            "Daily review: check-in, completed and in-progress tasks, worklogs, logged minutes.",
+            "Review one day (default today). Pass day as YYYY-MM-DD or shorthand such as \
+             yesterday. Invalid dates yield invalid_params. Returns JSON {day, checkin, \
+             completed_tasks, started_tasks, worklogs, total_minutes}. started_tasks reflects \
+             current status even for past dates. Use review_weekly for a seven-day summary.",
             object_schema(json!({ "day": date("Day to review, default today") }), &[]),
         ),
         McpToolDef::read_only(
@@ -485,7 +496,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::read_only(
             "search",
-            "Full-text search across tasks, objectives, worklogs, and inbox items.",
+            "Search local tasks, objectives, worklogs and Inbox items by Korean or English \
+             text. A blank query or a limit outside 1-100 yields invalid_params. Returns JSON \
+             {query, count, hits} with up to 20 hits by default. Each hit includes kind, id, \
+             title and snippet. Use tasks_list to filter tasks by status.",
             object_schema(
                 json!({
                     "query": text("Search text (Korean and English supported)"),
@@ -541,7 +555,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "task_set_status",
-            "Move a task to open, started, done, or dropped.",
+            "Set the status of an existing task by id to open, started, done or dropped. \
+             Moving to done sets completed_at and leaving done clears it. Returns the updated \
+             task as JSON. Unknown ids yield not_found and unsupported statuses yield \
+             invalid_params. Use task_update for title, due date or priority changes.",
             object_schema(
                 json!({ "id": text("Task ID"), "status": status }),
                 &["id", "status"],
@@ -550,7 +567,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         .with_annotations(ToolAnnotations::write().with_idempotent(true)),
         McpToolDef::write(
             "subtask_toggle",
-            "Toggle a subtask between done and not done.",
+            "Flip a subtask's done flag using the integer subtask_id from task_context \
+             (format=json, subtasks[].id). Returns the updated subtask as JSON or not_found \
+             for an unknown id. Calling twice restores the flag. Use task_set_status to \
+             change the parent task's status.",
             object_schema(
                 json!({ "subtask_id": { "type": "integer", "description": "Numeric subtask ID" } }),
                 &["subtask_id"],
@@ -558,7 +578,11 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "checkpoint_add",
-            "Record a structured progress checkpoint on a task (done / next / blockers).",
+            "Record a progress snapshot for an existing task_id. Supply a nonempty summary \
+             and optional string arrays done, next and blockers. The day defaults to today \
+             (YYYY-MM-DD or shorthand). Returns the new JSON checkpoint with summary in text \
+             and the arrays in meta. Unknown tasks yield not_found and invalid dates yield \
+             invalid_params. Use worklog_add for notes or time and task_update to edit fields.",
             object_schema(
                 json!({
                     "task_id": text("Task ID"),
@@ -573,7 +597,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "worklog_add",
-            "Append a worklog note, optionally tied to a task with logged minutes.",
+            "Append a free-form worklog entry with required nonempty text. Optionally link \
+             a task_id, log minutes or set day (YYYY-MM-DD or shorthand, default today). \
+             Returns the new JSON entry with kind=note. Unknown tasks yield not_found and \
+             invalid dates yield invalid_params. Use checkpoint_add for structured progress.",
             object_schema(
                 json!({
                     "text": text("Worklog text"),
@@ -586,7 +613,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "inbox_capture",
-            "Capture a manual Inbox item for later triage.",
+            "Create a manual Inbox item for later triage. Supply a nonempty title and \
+             optional summary and source_url. Returns the new item as JSON with its id and \
+             status=inbox. A missing or blank title yields invalid_params. Use inbox_pull \
+             to import external items or inbox_convert to turn an item into a task.",
             object_schema(
                 json!({
                     "title": text("Item title"),
@@ -598,7 +628,11 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "inbox_pull",
-            "Pull fresh items from installed, enabled work-app plugins into the Inbox.",
+            "Fetch Inbox items from all enabled, installed work-app plugins or one plugin_id \
+             and insert or update them in SQLite. Returns JSON {reports, failed, inbox_counts, \
+             warnings}. Unknown ids yield not_found. A missing plugin executable appears in \
+             failed. Only unmuted failures of a targeted plugin set isError. Use inbox_list \
+             to read cached items without contacting external apps.",
             object_schema(
                 json!({ "plugin_id": text("Only pull this plugin, e.g. outlook") }),
                 &[],
@@ -607,7 +641,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         .with_annotations(ToolAnnotations::write().with_open_world(true)),
         McpToolDef::write(
             "inbox_convert",
-            "Convert an Inbox item into a task (copies title, summary, and source link).",
+            "Convert an Inbox item by id from inbox_list. Copies title, summary and source \
+             link into a task with optional priority (P0-P3, default P2) and marks the item \
+             converted. Returns the new task as JSON or the existing linked task on repeat. \
+             Unknown ids yield not_found and invalid priorities yield invalid_params.",
             object_schema(
                 json!({ "id": text("Inbox item ID, e.g. C-0001"), "priority": priority }),
                 &["id"],
@@ -615,7 +652,10 @@ pub fn workstack_tools() -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "okr_progress",
-            "Set a key result's progress percentage (clamped to 0..=100).",
+            "Set a key result's absolute progress percentage using kr_id from okr_list. \
+             Integer progress is clamped to 0-100. Returns the updated key result as JSON \
+             with status done at 100 or active below 100. Unknown ids yield not_found and \
+             non-integer progress yields invalid_params.",
             object_schema(
                 json!({
                     "kr_id": text("Key result ID, e.g. KR-01"),
