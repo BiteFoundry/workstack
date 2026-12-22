@@ -20,7 +20,7 @@ const PULL_ENGINE_DETAIL: &str = "## Goal
 - [ ] 401 / 로그인 오류를 친절한 메시지로 표시
 
 ```rust
-let reports = pull_all_into_store(&mut registry, &store, None).await;
+let reports = pull_all_into_store(&mut registry, &store, None).await.reports;
 for report in &reports {
     println!(\"{}: {} new\", report.plugin_id, report.inserted);
 }

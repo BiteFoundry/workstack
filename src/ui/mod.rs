@@ -409,8 +409,17 @@ mod tests {
         let start = state.total_inbox_count();
         assert!(start >= 2, "demo seeds several inbox items");
         let tasks_before = state.store.list_tasks(None).expect("list tasks").len();
+        let inbox = state.selected_inbox().unwrap().id.clone();
 
         press(&mut state, 'c');
+        assert_eq!(state.undo_stack.len(), 1);
+        let created = state
+            .store
+            .get_inbox_item(&inbox)
+            .unwrap()
+            .unwrap()
+            .linked_task_id
+            .unwrap();
         assert!(state.modal.is_none());
         assert_eq!(state.total_inbox_count(), start - 1);
         let tasks_after = state.store.list_tasks(None).expect("list tasks").len();
@@ -425,6 +434,92 @@ mod tests {
         press(&mut state, 'u');
         assert_eq!(state.total_inbox_count(), start);
         assert!(state.undo_stack.is_empty());
+        assert_eq!(state.store.list_tasks(None).unwrap().len(), tasks_before);
+        assert!(state.store.get_task(&created).unwrap().is_none());
+        let restored = state.store.get_inbox_item(&inbox).unwrap().unwrap();
+        assert_eq!(restored.status, InboxStatus::Inbox);
+        assert_eq!(restored.linked_task_id, None);
+    }
+
+    #[test]
+    fn stale_inbox_conversion_never_owns_an_existing_task() {
+        let mut state = demo_state();
+        let inbox = state.inbox[0].id.clone();
+        let task = state.store.convert_inbox_to_task(&inbox, None).unwrap();
+        state.convert_inbox_by_id(&inbox);
+        assert!(state.undo_stack.is_empty());
+        assert_eq!(state.store.get_task(&task.id).unwrap().unwrap(), task);
+    }
+
+    #[test]
+    fn convert_undo_preserves_changed_tasks_and_links() {
+        for change in [
+            "detail", "step", "log", "blocked", "blocker", "linked", "relinked",
+        ] {
+            let mut state = demo_state();
+            let inbox = state.inbox[0].id.clone();
+            let other = state.inbox[1].id.clone();
+            state.convert_inbox_by_id(&inbox);
+            let store = &state.store;
+            let id = store
+                .get_inbox_item(&inbox)
+                .unwrap()
+                .unwrap()
+                .linked_task_id
+                .unwrap();
+            match change {
+                "detail" => {
+                    store
+                        .update_task(
+                            &id,
+                            TaskPatch {
+                                detail: Some("edited".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                }
+                "step" => {
+                    store.add_subtask(&id, "step").unwrap();
+                }
+                "log" => {
+                    store
+                        .add_worklog(&fmt_day(today()), Some(&id), Some(5), "work")
+                        .unwrap();
+                }
+                "blocked" => store.add_dependency(&id, "T-0001").unwrap(),
+                "blocker" => store.add_dependency("T-0001", &id).unwrap(),
+                _ => {
+                    store.link_inbox_to_task(&other, &id).unwrap();
+                    if change == "relinked" {
+                        store
+                            .set_inbox_status(&inbox, InboxStatus::Inbox, None)
+                            .unwrap();
+                    }
+                }
+            }
+            let detail = store.get_task_detail(&id).unwrap().unwrap();
+            let links = store.list_inbox(None, true).unwrap();
+            state.undo();
+            assert!(has_toast(&state, "Cannot undo"), "{change}");
+            assert_eq!(state.store.get_task_detail(&id).unwrap().unwrap(), detail);
+            assert_eq!(state.store.list_inbox(None, true).unwrap(), links);
+        }
+    }
+
+    #[test]
+    fn failed_board_updates_keep_the_cursor() {
+        let mut state = demo_state();
+        press(&mut state, '2');
+        let id = state.selected_task_id().unwrap();
+        let col = state.board_col;
+        state.store.delete_task(&id).unwrap();
+        state.move_board_card(true);
+        assert!(has_toast(&state, "Couldn't update"));
+        assert_eq!(state.board_col, col);
+        state.drop_task_to_column(&id, (col + 1) % 4);
+        assert_eq!(state.board_col, col);
+        assert_eq!(state.selected_task_id(), Some(id));
     }
 
     #[test]
@@ -743,13 +838,19 @@ mod tests {
             registry.clone(),
             &[report("teams", "exit status 1", false)],
             None,
+            None,
         );
         assert!(has_toast(&state, "Pull failed"));
         assert!(has_toast(&state, "teams"));
         assert!(!has_toast(&state, "up to date"));
 
         let mut state = demo_state();
-        state.finish_pull(registry, &[report("outlook", "sign in needed", true)], None);
+        state.finish_pull(
+            registry,
+            &[report("outlook", "sign in needed", true)],
+            None,
+            None,
+        );
         assert!(has_toast(&state, "outlook not pulled"));
         assert!(!has_toast(&state, "up to date"));
     }
@@ -761,7 +862,7 @@ mod tests {
             .reader_cache
             .insert(("outlook".into(), "ref-1".into()), "Old body".into());
         let registry = PluginRegistry::from_manifests(builtin_manifests(), &AppConfig::default());
-        state.finish_pull(registry, &[], None);
+        state.finish_pull(registry, &[], None, None);
         assert!(state.reader_cache.is_empty());
     }
 

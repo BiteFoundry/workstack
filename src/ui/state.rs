@@ -1181,11 +1181,11 @@ impl AppState {
 
     /// Changes status immediately (no confirm) and pushes an undo entry. Completing a
     /// blocked task is allowed and only produces a friendly informational note.
-    pub fn apply_task_status(&mut self, task: &Task, status: TaskStatus) {
+    pub fn apply_task_status(&mut self, task: &Task, status: TaskStatus) -> bool {
         if task.status == status {
             self.toasts
                 .info(format!("{} is already {}", task.id, status.label()));
-            return;
+            return false;
         }
         let open_blockers = self.open_blockers_of(&task.id);
         match self.store.set_task_status(&task.id, status) {
@@ -1212,10 +1212,13 @@ impl AppState {
                         .success(format!("{verb} {} · u to undo", task.id));
                 }
                 self.reload_all();
+                true
             }
-            Err(err) => self
-                .toasts
-                .error(format!("Couldn't update {}: {err:#}", task.id)),
+            Err(err) => {
+                self.toasts
+                    .error(format!("Couldn't update {}: {err:#}", task.id));
+                false
+            }
         }
     }
 
@@ -1265,9 +1268,10 @@ impl AppState {
                 .info(format!("{} is already in {}", task.id, next.label()));
             return;
         }
-        self.apply_task_status(&task, next);
-        self.board_col = next.col_index();
-        self.select_task(&task.id);
+        if self.apply_task_status(&task, next) {
+            self.board_col = next.col_index();
+            self.select_task(&task.id);
+        }
     }
 
     /// Board drag-and-drop completion: moves `task_id` into column `col`.
@@ -1276,12 +1280,10 @@ impl AppState {
             return;
         };
         let status = TaskStatus::from_col_index(col);
-        if status == task.status {
-            return;
+        if self.apply_task_status(&task, status) {
+            self.board_col = col.min(3);
+            self.select_task(task_id);
         }
-        self.apply_task_status(&task, status);
-        self.board_col = col.min(3);
-        self.select_task(task_id);
     }
 
     pub fn toggle_selected_subtask(&mut self) {
@@ -1312,41 +1314,30 @@ impl AppState {
         self.toggle_selected_subtask();
     }
 
-    /// Pops the latest undo entry (a `Convert` pops its task + inbox pair together).
+    /// Pops the latest undo entry.
     pub fn undo(&mut self) {
         let Some(first) = self.undo_stack.pop() else {
             self.toasts.info("Nothing to undo");
             return;
         };
-        let label = undo_label(&first).to_string();
-        let mut batch = vec![first];
-        if label.starts_with("Convert ") {
-            while self
-                .undo_stack
-                .last()
-                .is_some_and(|next| undo_label(next) == label)
-            {
-                if let Some(next) = self.undo_stack.pop() {
-                    batch.push(next);
-                }
-            }
-        }
-        let errors: Vec<String> = batch
-            .iter()
-            .filter_map(|action| self.apply_undo(action).err())
-            .map(|err| format!("{err:#}"))
-            .collect();
-        if errors.is_empty() {
-            self.toasts.success(format!("Undid {label}"));
-        } else {
-            self.toasts
-                .error(format!("Undo {label} failed: {}", errors.join("; ")));
+        let label = undo_label(&first);
+        match self.apply_undo(&first) {
+            Ok(()) => self.toasts.success(format!("Undid {label}")),
+            Err(err) => self.toasts.error(format!("Undo {label} failed: {err:#}")),
         }
         self.reload_all();
     }
 
     fn apply_undo(&self, action: &UndoAction) -> Result<()> {
         match action {
+            UndoAction::DeleteCreatedTask {
+                task_id,
+                inbox_id,
+                created_updated_at,
+                ..
+            } => self
+                .store
+                .undo_created_inbox_task(task_id, inbox_id, created_updated_at)?,
             UndoAction::RestoreTaskStatus {
                 task_id, previous, ..
             } => {
@@ -1408,22 +1399,24 @@ impl AppState {
         let Some(item) = self.inbox_item_by_id(id) else {
             return;
         };
-        match self.store.convert_inbox_to_task(&item.id, None) {
-            Ok(task) => {
-                let label = format!("Convert {}", item.id);
-                self.undo_stack.push(UndoAction::RestoreTaskStatus {
-                    task_id: task.id.clone(),
-                    previous: TaskStatus::Dropped,
-                    label: label.clone(),
-                });
-                self.undo_stack.push(UndoAction::RestoreInboxStatus {
-                    inbox_id: item.id.clone(),
-                    previous: item.status,
-                    previous_linked: item.linked_task_id.clone(),
-                    label,
-                });
-                self.toasts
-                    .success(format!("Converted {} → {} · u to undo", item.id, task.id));
+        match self
+            .store
+            .convert_inbox_to_task_with_created(&item.id, None)
+        {
+            Ok((task, created)) => {
+                if created {
+                    self.undo_stack.push(UndoAction::DeleteCreatedTask {
+                        task_id: task.id.clone(),
+                        inbox_id: item.id.clone(),
+                        created_updated_at: task.updated_at,
+                        label: format!("Convert {}", item.id),
+                    });
+                    self.toasts
+                        .success(format!("Converted {} → {} · u to undo", item.id, task.id));
+                } else {
+                    self.toasts
+                        .info(format!("Already converted to {}", task.id));
+                }
                 self.reload_all();
             }
             Err(err) => self
@@ -2137,6 +2130,7 @@ impl AppState {
         registry: PluginRegistry,
         reports: &[PullReport],
         only: Option<String>,
+        counts_warning: Option<String>,
     ) {
         let before = self.total_inbox_count();
         self.plugins = registry;
@@ -2150,6 +2144,9 @@ impl AppState {
             .map_or_else(|| "apps".to_string(), |id| self.plugin_label(id).1);
         let failed: Vec<&PullReport> = reports.iter().filter(|r| !r.is_ok() && !r.muted).collect();
         let muted: Vec<&PullReport> = reports.iter().filter(|r| !r.is_ok() && r.muted).collect();
+        if let Some(warning) = counts_warning {
+            return self.toasts.warn(warning);
+        }
         if !failed.is_empty() {
             let detail: Vec<String> = failed.iter().map(|r| r.summary_line()).collect();
             let new = if added > 0 {
@@ -2656,7 +2653,8 @@ const fn status_verb(status: TaskStatus) -> &'static str {
 
 fn undo_label(action: &UndoAction) -> &str {
     match action {
-        UndoAction::RestoreTaskStatus { label, .. }
+        UndoAction::DeleteCreatedTask { label, .. }
+        | UndoAction::RestoreTaskStatus { label, .. }
         | UndoAction::RestoreTaskPriority { label, .. }
         | UndoAction::RestoreInboxStatus { label, .. }
         | UndoAction::RestoreKrProgress { label, .. }
@@ -2667,6 +2665,7 @@ fn undo_label(action: &UndoAction) -> &str {
 fn undo_refers_to(action: &UndoAction, ids: &HashSet<String>, steps: &HashSet<i64>) -> bool {
     match action {
         UndoAction::RestoreTaskStatus { task_id, .. }
+        | UndoAction::DeleteCreatedTask { task_id, .. }
         | UndoAction::RestoreTaskPriority { task_id, .. } => ids.contains(task_id),
         UndoAction::RestoreKrProgress { kr_id, .. } => ids.contains(kr_id),
         UndoAction::RestoreSubtaskDone { subtask_id, .. } => steps.contains(subtask_id),

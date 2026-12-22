@@ -5,7 +5,7 @@
 //! the UI can render them dimmed instead of shouting.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     io::ErrorKind,
     process::Stdio,
@@ -382,15 +382,20 @@ fn extract_json_body(value: &Value) -> Option<String> {
     }
 }
 
+pub struct PullOutcome {
+    pub reports: Vec<PullReport>,
+    pub counts: Option<HashMap<String, usize>>,
+    pub counts_warning: Option<String>,
+}
+
 /// Pulls every enabled + installed plugin concurrently (or only `only_plugin`), upserts the
 /// results into `store`, records per-plugin status on `registry`, and refreshes its inbox
-/// counts. Reports are returned in registry order. Never fails as a whole: every problem is a
-/// per-plugin report.
+/// counts. A count failure leaves the ordered reports available.
 pub async fn pull_all_into_store(
     registry: &mut PluginRegistry,
     store: &WorkStore,
     only_plugin: Option<&str>,
-) -> Vec<PullReport> {
+) -> PullOutcome {
     let only = only_plugin
         .map(|id| id.trim().to_ascii_lowercase())
         .filter(|id| !id.is_empty());
@@ -500,11 +505,19 @@ pub async fn pull_all_into_store(
         reports.push(report);
     }
 
-    if let Ok(counts) = store.inbox_counts_by_plugin() {
-        registry.sync_counts(&counts);
-    }
     reports.sort_by_key(|report| registry_position(registry, &report.plugin_id));
-    reports
+    let counts = store.inbox_counts_by_plugin();
+    if let Ok(counts) = &counts {
+        registry.sync_counts(counts);
+    }
+    PullOutcome {
+        reports,
+        counts_warning: counts
+            .as_ref()
+            .err()
+            .map(|e| format!("Inbox counts unavailable: {e}")),
+        counts: counts.ok(),
+    }
 }
 
 fn record(registry: &mut PluginRegistry, report: &PullReport) {
@@ -2040,7 +2053,9 @@ mod tests {
         assert!(registry.get("fake-ok").unwrap().installed);
         assert!(!registry.get("ghost").unwrap().installed);
 
-        let reports = pull_all_into_store(&mut registry, &store, None).await;
+        let reports = pull_all_into_store(&mut registry, &store, None)
+            .await
+            .reports;
         assert_eq!(reports.len(), 2, "{reports:?}");
         assert_eq!(reports[0].plugin_id, "fake-ok");
         assert!(reports[0].is_ok());
@@ -2063,23 +2078,31 @@ mod tests {
         );
         assert!(registry.get("ghost").unwrap().last_pull_at.is_none());
 
-        let again = pull_all_into_store(&mut registry, &store, Some(" FAKE-OK ")).await;
+        let again = pull_all_into_store(&mut registry, &store, Some(" FAKE-OK "))
+            .await
+            .reports;
         assert_eq!(again.len(), 1);
         assert_eq!((again[0].fetched, again[0].inserted), (2, 0));
 
-        let skipped = pull_all_into_store(&mut registry, &store, Some("ghost")).await;
+        let skipped = pull_all_into_store(&mut registry, &store, Some("ghost"))
+            .await
+            .reports;
         assert!(skipped[0].muted);
         assert!(skipped[0]
             .error
             .as_deref()
             .is_some_and(|e| e.contains("not installed")));
 
-        let unknown = pull_all_into_store(&mut registry, &store, Some("nope")).await;
+        let unknown = pull_all_into_store(&mut registry, &store, Some("nope"))
+            .await
+            .reports;
         assert_eq!(unknown.len(), 1);
         assert!(!unknown[0].is_ok());
 
         registry.set_enabled("fake-ok", false);
-        let disabled = pull_all_into_store(&mut registry, &store, Some("fake-ok")).await;
+        let disabled = pull_all_into_store(&mut registry, &store, Some("fake-ok"))
+            .await
+            .reports;
         assert_eq!(disabled[0].error.as_deref(), Some("plugin is disabled"));
         assert_eq!(
             store.inbox_counts_by_plugin().unwrap().get("fake-ok"),

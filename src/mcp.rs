@@ -322,7 +322,8 @@ impl WorkstackMcpHandler {
                 return Err(not_found("plugin", id));
             }
         }
-        let reports = pull_all_into_store(&mut registry, &self.store, plugin_id.as_deref()).await;
+        let outcome = pull_all_into_store(&mut registry, &self.store, plugin_id.as_deref()).await;
+        let reports = outcome.reports;
         let failed: Vec<&str> = reports
             .iter()
             .filter(|report| !report.is_ok())
@@ -330,13 +331,11 @@ impl WorkstackMcpHandler {
             .collect();
         let targeted_failure =
             plugin_id.is_some() && reports.iter().any(|r| r.error.is_some() && !r.muted);
-        let counts = self
-            .blocking(|h| h.store.inbox_counts_by_plugin().map_err(store_err))
-            .await?;
         Ok(structured(&json!({
             "reports": to_json(&reports)?,
             "failed": failed,
-            "inbox_counts": counts,
+            "inbox_counts": outcome.counts,
+            "warnings": outcome.counts_warning.into_iter().collect::<Vec<_>>(),
         }))?
         .with_error(targeted_failure))
     }
