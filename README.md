@@ -131,6 +131,7 @@ bitefoundry-workstack report weekly         # Markdown weekly summary
 bitefoundry-workstack serve                 # Hardened loopback HTTP API (127.0.0.1:8795)
 bitefoundry-workstack mcp [--read-only]     # Stdio JSON-RPC 2.0 MCP server
 bitefoundry-workstack doctor                # Config/data paths, database and plugin health
+bitefoundry-workstack -w <name> doctor --repair  # Back up and re-init a corrupt workspace DB
 ```
 
 ## Security & Privacy
